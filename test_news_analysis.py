@@ -1,5 +1,8 @@
+import json
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import server
 from server import compute_institutional_quant
@@ -18,6 +21,45 @@ class NewsAnalysisTests(unittest.TestCase):
         self.assertEqual(pip_size, 0.0001)
         self.assertAlmostEqual(pip_value, 10.0 / 1.36)
         self.assertEqual(contract_size, 100000.0)
+
+    def test_signal_log_appends_once_per_event_id(self):
+        original_file = server.LOG_FILE
+        original_ids = server.g_logged_event_ids
+        original_loaded = server.g_log_ids_loaded
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                server.LOG_FILE = Path(tmp) / "signal_log.jsonl"
+                server.g_logged_event_ids = set()
+                server.g_log_ids_loaded = False
+                event = {
+                    "event_id": "USD|CPI m/m|2026-12-15T13:30:00+00:00",
+                    "title": "CPI m/m",
+                    "country": "USD",
+                    "date": "2026-12-15T13:30:00+00:00",
+                    "forecast": "0.2%",
+                    "previous": "0.3%",
+                    "actual": "0.5%",
+                }
+                analysis = {
+                    "z_score": 2.5,
+                    "usd_score": 20.0,
+                    "usd_verdict": "USD STRONG",
+                    "signals": {"GOLD": "Bearish bias"},
+                    "vix": 18.0,
+                    "vol_regime": "NORMAL VOLATILITY REGIME",
+                }
+                self.assertTrue(server._log_new_actual(event, analysis))
+                self.assertFalse(server._log_new_actual(event, analysis))
+                lines = server.LOG_FILE.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 1)
+                entry = json.loads(lines[0])
+                self.assertEqual(entry["schema_version"], 1)
+                self.assertEqual(entry["event_id"], event["event_id"])
+                self.assertEqual(entry["actual"], "0.5%")
+        finally:
+            server.LOG_FILE = original_file
+            server.g_logged_event_ids = original_ids
+            server.g_log_ids_loaded = original_loaded
 
     def test_missing_actual_does_not_create_directional_news_signal(self):
         result = compute_institutional_quant(

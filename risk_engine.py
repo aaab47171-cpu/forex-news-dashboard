@@ -368,12 +368,38 @@ def ledger_gate(ledger: dict[str, Any], now: datetime, equity: float) -> list[st
     return reasons
 
 
-def record_closed_trade(ledger: dict[str, Any], pnl: float, now: datetime, stopped_out: bool) -> None:
+def record_closed_trade(
+    ledger: dict[str, Any],
+    pnl: float,
+    now: datetime,
+    stopped_out: bool,
+    *,
+    symbol: str | None = None,
+    side: str | None = None,
+    entry: float | None = None,
+    exit_price: float | None = None,
+    reason: str | None = None,
+    z_score: float | None = None,
+    verdict: str | None = None,
+    signal_id: str | None = None,
+) -> None:
     now_utc = _aware(now)
     rollover_ledger(ledger, now_utc)
     ledger["balance"] = round(float(ledger.get("balance", 0.0)) + pnl, 2)
     ledger["daily_realized_pnl"] = round(float(ledger.get("daily_realized_pnl", 0.0)) + pnl, 2)
-    ledger.setdefault("closed_trades", []).append({"closed_at": now_utc.isoformat(), "pnl": round(pnl, 2), "stopped_out": stopped_out})
+    ledger.setdefault("closed_trades", []).append({
+        "closed_at": now_utc.isoformat(),
+        "pnl": round(pnl, 2),
+        "stopped_out": stopped_out,
+        "symbol": symbol,
+        "side": side,
+        "entry": entry,
+        "exit": exit_price,
+        "reason": reason,
+        "z_score": z_score,
+        "verdict": verdict,
+        "signal_id": signal_id,
+    })
     if stopped_out:
         ledger["cooldown_until"] = (now_utc + timedelta(hours=2)).isoformat()
     if pnl < 0:
@@ -399,6 +425,9 @@ def open_paper_position(
     risk_fraction: float = 0.01,
     notional_per_lot: float | None = None,
     max_leverage: float = 1.0,
+    z_score: float | None = None,
+    verdict: str | None = None,
+    signal_id: str | None = None,
 ) -> dict[str, Any]:
     if ledger.get("positions"):
         raise ValueError("Only one open paper position is allowed at a time.")
@@ -428,6 +457,9 @@ def open_paper_position(
         "spread_pips": spread_pips,
         "opened_at": _aware(now).isoformat(),
         "best_price": entry,
+        "z_score": z_score,
+        "verdict": verdict,
+        "signal_id": signal_id,
     }
     ledger.setdefault("positions", []).append(position)
     return position
@@ -493,7 +525,20 @@ def manage_paper_positions(ledger: dict[str, Any], prices: dict[str, float], now
             continue
 
         pnl = round(_position_pnl(position, exit_price), 2)
-        record_closed_trade(ledger, pnl, now_utc, stopped_out=reason == "stop")
+        record_closed_trade(
+            ledger,
+            pnl,
+            now_utc,
+            stopped_out=reason == "stop",
+            symbol=position["symbol"],
+            side=side,
+            entry=entry,
+            exit_price=exit_price,
+            reason=reason,
+            z_score=position.get("z_score"),
+            verdict=position.get("verdict"),
+            signal_id=position.get("signal_id"),
+        )
         closed.append({**position, "exit_price": exit_price, "exit_reason": reason, "pnl": pnl, "closed_at": now_utc.isoformat()})
 
     ledger["positions"] = remaining
@@ -511,7 +556,20 @@ def manage_paper_positions(ledger: dict[str, Any], prices: dict[str, float], now
         for position in remaining:
             mark = prices.get(position["symbol"], position["entry"])
             pnl = round(_position_pnl(position, mark), 2)
-            record_closed_trade(ledger, pnl, now_utc, stopped_out=False)
+            record_closed_trade(
+                ledger,
+                pnl,
+                now_utc,
+                stopped_out=False,
+                symbol=position["symbol"],
+                side=position["side"],
+                entry=position["entry"],
+                exit_price=mark,
+                reason="daily_limit",
+                z_score=position.get("z_score"),
+                verdict=position.get("verdict"),
+                signal_id=position.get("signal_id"),
+            )
             closed.append({**position, "exit_price": mark, "exit_reason": "daily_limit", "pnl": pnl, "closed_at": now_utc.isoformat()})
         ledger["positions"] = []
 

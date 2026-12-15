@@ -124,6 +124,25 @@ class RiskEngineTests(unittest.TestCase):
         self.assertTrue(any("spread is required" in reason for reason in result["reasons"]))
         self.assertTrue(any("actual-vs-forecast" in reason for reason in result["reasons"]))
 
+    def test_closed_trade_persists_signal_metadata(self):
+        ledger = new_ledger(10000, self.now)
+        record_closed_trade(
+            ledger, 50.0, self.now, stopped_out=False,
+            symbol="USDCAD", side="long", entry=1.36, exit_price=1.365,
+            reason="target", z_score=1.2,
+            verdict="CAD WEAK (USDCAD BULLISH)",
+            signal_id="CAD|CPI m/m|2026-11-13T13:30:00+00:00",
+        )
+        trade = ledger["closed_trades"][-1]
+        self.assertEqual(trade["symbol"], "USDCAD")
+        self.assertEqual(trade["side"], "long")
+        self.assertEqual(trade["entry"], 1.36)
+        self.assertEqual(trade["exit"], 1.365)
+        self.assertEqual(trade["reason"], "target")
+        self.assertEqual(trade["z_score"], 1.2)
+        self.assertEqual(trade["verdict"], "CAD WEAK (USDCAD BULLISH)")
+        self.assertEqual(trade["signal_id"], "CAD|CPI m/m|2026-11-13T13:30:00+00:00")
+
     def test_break_even_trailing_stop_and_stop_cooldown(self):
         ledger = new_ledger(10000, self.now)
         open_paper_position(

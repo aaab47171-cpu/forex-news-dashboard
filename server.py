@@ -96,6 +96,9 @@ g_technicals = {name: {"rsi_14": None, "ema_20": None, "ema_50": None, "support"
 g_live_news = {"headlines": [], "feed_status": {}, "overall_sentiment": "SYNCING...", "updated_at": None}
 g_cache_lock = threading.Lock()
 g_paper_lock = threading.RLock()
+g_log_lock = threading.Lock()
+g_logged_event_ids = set()
+g_log_ids_loaded = False
 g_paper_ledger = None
 g_background_lock = threading.Lock()
 g_background_started = False
@@ -191,8 +194,73 @@ def log_signal(entry):
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return True
     except Exception as e:
         print(f"[Log error] {e}")
+        return False
+
+def _load_logged_event_ids():
+    ids = set()
+    if not LOG_FILE.exists():
+        return ids
+    try:
+        with open(LOG_FILE, "r", encoding="utf-8") as log_file:
+            for line in log_file:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and entry.get("event_id"):
+                    ids.add(entry["event_id"])
+    except OSError:
+        pass
+    return ids
+
+def _ensure_logged_event_ids():
+    global g_log_ids_loaded
+    if g_log_ids_loaded:
+        return
+    with g_log_lock:
+        if g_log_ids_loaded:
+            return
+        g_logged_event_ids.update(_load_logged_event_ids())
+        g_log_ids_loaded = True
+
+def _log_new_actual(ev, analysis):
+    """Append one signal entry the first time an event's actual release is seen."""
+    if not ev or not str(ev.get("actual", "")).strip():
+        return False
+    event_id = ev.get("event_id")
+    if not event_id:
+        return False
+    _ensure_logged_event_ids()
+    with g_log_lock:
+        if event_id in g_logged_event_ids:
+            return False
+        entry = {
+            "schema_version": 1,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event_id": event_id,
+            "event": ev.get("title", ""),
+            "country": ev.get("country", ""),
+            "release_time": ev.get("date", ""),
+            "forecast": ev.get("forecast", ""),
+            "previous": ev.get("previous", ""),
+            "actual": ev.get("actual", ""),
+            "z_score": analysis.get("z_score"),
+            "usd_score": analysis.get("usd_score"),
+            "verdict": analysis.get("usd_verdict"),
+            "signals": analysis.get("signals"),
+            "vix": analysis.get("vix"),
+            "vol_regime": analysis.get("vol_regime"),
+        }
+        if not log_signal(entry):
+            return False
+        g_logged_event_ids.add(event_id)
+        return True
 
 def count_logged_signals():
     if not LOG_FILE.exists(): return 0
@@ -2020,6 +2088,9 @@ def api_paper_open():
       risk_fraction=0.01,
       notional_per_lot=notional_per_lot,
       max_leverage=1.0,
+      z_score=_float_input(payload, "z_score"),
+      verdict=str(payload["verdict"]) if payload.get("verdict") else None,
+      signal_id=str(payload["signal_id"]) if payload.get("signal_id") else None,
     )
     save_paper_ledger()
   return jsonify({"opened": True, "mode": "paper", "position": position, "paper": paper_status(now)})
@@ -2087,6 +2158,15 @@ def api_status():
       atrs=g_atrs,
       market_data_fresh=market_data_fresh,
     )
+    _ensure_logged_event_ids()
+    for ev in events:
+      event_id = ev.get("event_id")
+      if not event_id or event_id in g_logged_event_ids or not str(ev.get("actual", "")).strip():
+        continue
+      ev_analysis = analysis if target_ev and event_id == target_ev.get("event_id") else compute_institutional_quant(
+        ev, g_prices, g_slopes, daily_chg=g_daily_chg, atrs=g_atrs, market_data_fresh=market_data_fresh
+      )
+      _log_new_actual(ev, ev_analysis)
     ev_country_code = target_ev.get("country", "USD").upper() if target_ev else "USD"
     ev_title_upper = (target_ev.get("title", "") if target_ev else "").upper()
     cluster_events = []
