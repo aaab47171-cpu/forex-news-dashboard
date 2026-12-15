@@ -36,6 +36,7 @@ from market_intel import (
 )
 from signal_log import append_signal_entry, build_signal_entry, build_spot_prices
 from spike_radar import compute_spike_radar
+from news_playbook import compute_news_playbook, parse_settings
 
 app = Flask(__name__)
 
@@ -1285,6 +1286,16 @@ HTML_TEMPLATE = """
     .radar-bar { height: 5px; border-radius: 999px; background: rgba(148, 163, 184, 0.18); overflow: hidden; }
     .radar-bar > div { height: 100%; background: linear-gradient(90deg, #f59e0b, #fbbf24); }
     #radar-sound-btn { cursor: pointer; font-family: 'JetBrains Mono'; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 8px; background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .pb-settings { display: flex; flex-wrap: wrap; gap: 10px 16px; margin-bottom: 12px; font-size: 11px; color: #94a3b8; }
+    .pb-settings label { display: flex; flex-direction: column; gap: 4px; font-weight: 700; }
+    .pb-settings select, .pb-settings input { background: #070c17; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 6px; color: #e2e8f0; padding: 5px 8px; font: 11px 'JetBrains Mono'; }
+    .pb-timeline { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 2px; margin-top: 10px; }
+    .pb-step { flex: 0 0 auto; min-width: 128px; padding: 6px 8px; border-radius: 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(148, 163, 184, 0.18); font-size: 10px; color: #cbd5e1; line-height: 1.45; }
+    .pb-step strong { display: block; color: #fbbf24; font-family: 'JetBrains Mono'; font-size: 11px; }
+    .pb-sweep-high { color: #f87171; }
+    .pb-sweep-medium { color: #fbbf24; }
+    .pb-sweep-low { color: #34d399; }
+    .pb-sweep-unknown { color: #94a3b8; }
     .confirmation-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; color: #cbd5e1; font: 12px 'JetBrains Mono'; }
     .source-links { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 14px; }
     .source-links a { color: var(--accent); font-size: 12px; font-weight: 700; }
@@ -1319,6 +1330,52 @@ HTML_TEMPLATE = """
 
     <!-- Gold Trader Context Notice -->
     <div class="gold-notice" id="gold-advisory-box" style="display:none;"></div>
+
+    <!-- News Playbook: plan the trade before the window -->
+    <div class="card" id="playbook-card" style="display:none; margin-bottom:14px; padding:16px 20px; border:1px solid rgba(56,189,248,0.3); background:linear-gradient(135deg, rgba(8,20,36,0.96), rgba(11,17,32,0.92));">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span style="font-weight:800; font-size:14px; color:#38bdf8;">📋 NEWS PLAYBOOK</span>
+          <span class="radar-badge wait" id="playbook-status">PLANNING</span>
+          <span id="playbook-direction" style="font-family:'JetBrains Mono'; font-size:12px; font-weight:800; color:#e2e8f0;">—</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="radar-badge wait" id="playbook-confidence">Confidence —%</span>
+          <span class="radar-badge wait" id="playbook-spike">Spike —%</span>
+          <span id="playbook-primary" style="font-family:'JetBrains Mono'; font-size:11px; color:#94a3b8;"></span>
+        </div>
+      </div>
+      <div class="pb-settings">
+        <label>RISK MODE
+          <select id="pb-risk">
+            <option value="conservative">Conservative (wider SL)</option>
+            <option value="balanced">Balanced</option>
+            <option value="aggressive">Aggressive (tight SL)</option>
+          </select>
+        </label>
+        <label>PRE-ENTRY LEAD
+          <select id="pb-lead">
+            <option value="15">15 / 10 / 5 min</option>
+            <option value="10">10 / 5 min</option>
+            <option value="5">5 min only</option>
+          </select>
+        </label>
+        <label>MIN CONFIDENCE
+          <input id="pb-minconf" type="number" min="30" max="90" step="5" value="60">
+        </label>
+        <label>BINARY EXPIRY
+          <select id="pb-expiry">
+            <option value="60">1 minute</option>
+            <option value="180">3 minutes</option>
+            <option value="300">5 minutes</option>
+          </select>
+        </label>
+      </div>
+      <div class="radar-grid" id="playbook-symbols"></div>
+      <div class="pb-timeline" id="playbook-timeline"></div>
+      <ul id="playbook-checklist" style="margin:10px 0 0; padding-left:18px; font-size:11px; color:#cbd5e1; line-height:1.6;"></ul>
+      <div id="playbook-note" style="font-size:11px; color:#94a3b8; margin-top:8px; line-height:1.5;"></div>
+    </div>
 
     <!-- Pre-News Spike Radar (T-10m -> T-10s) -->
     <div class="card" id="spike-radar-card" style="display:none; margin-bottom:14px; padding:16px 20px; border:1px solid rgba(245,158,11,0.35); background:linear-gradient(135deg, rgba(28,19,6,0.95), rgba(11,17,32,0.92));">
@@ -1717,6 +1774,203 @@ HTML_TEMPLATE = """
       return wrap;
     }
 
+    // ---- News Playbook (plan ahead) ----
+    const PLAYBOOK_DEFAULTS = { risk_mode: 'balanced', max_lead_minutes: 15, min_confidence: 60, binary_expiry_seconds: 60 };
+    let playbookSettings = { ...PLAYBOOK_DEFAULTS };
+    try {
+      Object.assign(playbookSettings, JSON.parse(localStorage.getItem('newsPlaybook') || '{}'));
+    } catch (e) {}
+
+    function applyPlaybookControls() {
+      const risk = document.getElementById('pb-risk');
+      if (risk) risk.value = playbookSettings.risk_mode;
+      const lead = document.getElementById('pb-lead');
+      if (lead) lead.value = String(playbookSettings.max_lead_minutes);
+      const conf = document.getElementById('pb-minconf');
+      if (conf) conf.value = String(playbookSettings.min_confidence);
+      const expiry = document.getElementById('pb-expiry');
+      if (expiry) expiry.value = String(playbookSettings.binary_expiry_seconds);
+    }
+
+    function savePlaybookSettings() {
+      const risk = document.getElementById('pb-risk');
+      const lead = document.getElementById('pb-lead');
+      const conf = document.getElementById('pb-minconf');
+      const expiry = document.getElementById('pb-expiry');
+      playbookSettings = {
+        risk_mode: risk ? risk.value : PLAYBOOK_DEFAULTS.risk_mode,
+        max_lead_minutes: lead ? parseInt(lead.value, 10) : PLAYBOOK_DEFAULTS.max_lead_minutes,
+        min_confidence: conf ? Math.max(30, Math.min(90, parseInt(conf.value, 10) || 60)) : PLAYBOOK_DEFAULTS.min_confidence,
+        binary_expiry_seconds: expiry ? parseInt(expiry.value, 10) : PLAYBOOK_DEFAULTS.binary_expiry_seconds
+      };
+      localStorage.setItem('newsPlaybook', JSON.stringify(playbookSettings));
+      updateStatus();
+    }
+
+    function bindPlaybookControls() {
+      ['pb-risk', 'pb-lead', 'pb-minconf', 'pb-expiry'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('change', savePlaybookSettings);
+      });
+    }
+
+    function formatBd(iso, withSeconds) {
+      if (!iso) return '—';
+      const date = new Date(iso);
+      if (Number.isNaN(date.getTime())) return '—';
+      const options = { timeZone: 'Asia/Dhaka', hour: '2-digit', minute: '2-digit', hour12: true };
+      if (withSeconds) options.second = '2-digit';
+      return new Intl.DateTimeFormat('en-GB', options).format(date) + ' BD';
+    }
+
+    function pbLine(text, css) {
+      const el = document.createElement('div');
+      el.style.cssText = css || 'font-family:"JetBrains Mono"; font-size:11px; color:#94a3b8; line-height:1.5;';
+      el.textContent = text;
+      return el;
+    }
+
+    function renderPlaybookSymbol(row) {
+      const wrap = document.createElement('div');
+      wrap.className = 'radar-row';
+
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;';
+      const name = document.createElement('div');
+      name.style.cssText = 'font-weight:800; font-size:13px; color:#e2e8f0;';
+      name.textContent = row.symbol;
+      const badge = document.createElement('span');
+      badge.className = 'radar-badge ' + (row.direction === 'BUY' ? 'buy' : row.direction === 'SELL' ? 'sell' : 'wait');
+      badge.textContent = row.direction;
+      head.append(name, badge);
+      wrap.appendChild(head);
+
+      wrap.appendChild(pbLine(
+        `Conf ${row.confidence}% (${row.confidence_label}) • Spike ${row.spike_chance}% (${row.spike_label})`,
+        "font-family:'JetBrains Mono'; font-size:11px; color:#cbd5e1;"
+      ));
+
+      const bar = document.createElement('div');
+      bar.className = 'radar-bar';
+      bar.style.marginTop = '6px';
+      const fill = document.createElement('div');
+      fill.style.width = Math.max(0, Math.min(100, row.confidence)) + '%';
+      bar.appendChild(fill);
+      wrap.appendChild(bar);
+
+      if (row.sl && row.tp) {
+        wrap.appendChild(pbLine(
+          `SL ${row.sl.price} (${row.sl.units} ${row.unit}) | TP ${row.tp.price} (${row.tp.units} ${row.unit}) | RR ${row.rr}`,
+          "font-family:'JetBrains Mono'; font-size:11px; color:#cbd5e1; margin-top:6px;"
+        ));
+        if (row.lots) {
+          wrap.appendChild(pbLine(
+            `Lots ${row.lots} | Risk $${row.risk_amount} (${Math.round(row.risk_fraction * 1000) / 10}%)`,
+            "font-family:'JetBrains Mono'; font-size:10.5px; color:#94a3b8; margin-top:2px;"
+          ));
+        }
+      }
+
+      const sweep = row.sweep_risk || {};
+      const sweepClass = 'pb-sweep-' + String(sweep.level || 'unknown').toLowerCase();
+      const sweepText = sweep.level === 'UNKNOWN'
+        ? 'Sweep risk: unknown'
+        : `Sweep risk: ${sweep.level}` + (sweep.distance_pips !== null && sweep.distance_pips !== undefined ? ` (${sweep.distance_pips} ${row.unit} to level)` : '');
+      wrap.appendChild(pbLine(sweepText + (sweep.detail ? ' — ' + sweep.detail : ''), `font-family:'JetBrains Mono'; font-size:10.5px; margin-top:5px; ${sweepClass}`));
+
+      const binary = row.binary || {};
+      if (binary.entry_at) {
+        const mins = Math.round((binary.expiry_seconds || 60) / 60);
+        wrap.appendChild(pbLine(
+          `Binary: ${formatBd(binary.entry_at, true)} → ${formatBd(binary.expiry_at, true)} (${mins}m)` + (binary.allowed ? ' ✓' : ' — needs confidence'),
+          "font-family:'JetBrains Mono'; font-size:10.5px; color:#cbd5e1; margin-top:5px;"
+        ));
+      }
+
+      const windows = row.entry_windows || [];
+      if (windows.length) {
+        const parts = windows.map(w => `${w.lead_minutes}m ${formatBd(w.at, false)} ${w.allowed ? '✓' : '·'}`);
+        wrap.appendChild(pbLine('Pre-entry: ' + parts.join(' • '), "font-family:'JetBrains Mono'; font-size:10.5px; color:#94a3b8; margin-top:5px;"));
+      }
+
+      if (row.reasons && row.reasons.length) {
+        wrap.appendChild(pbLine(row.reasons[0], 'font-size:10.5px; color:#94a3b8; margin-top:6px; line-height:1.45;'));
+      }
+      return wrap;
+    }
+
+    function renderNewsPlaybook(pb) {
+      const card = document.getElementById('playbook-card');
+      if (!card) return;
+      if (!pb || !pb.show) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = 'block';
+
+      const status = document.getElementById('playbook-status');
+      if (status) {
+        status.textContent = pb.status;
+        status.className = 'radar-badge ' + (pb.status === 'LIVE' ? 'buy' : 'wait');
+      }
+      const direction = document.getElementById('playbook-direction');
+      if (direction) {
+        direction.textContent = pb.direction_summary || 'NO CLEAR DIRECTION';
+        const bias = (pb.expectation || {}).bias;
+        direction.style.color = bias === 'bullish' ? '#34d399' : bias === 'bearish' ? '#f87171' : '#94a3b8';
+      }
+      const conf = document.getElementById('playbook-confidence');
+      if (conf) {
+        conf.textContent = `Confidence ${pb.confidence}% (${pb.confidence_label})`;
+        conf.className = 'radar-badge ' + (pb.confidence >= (pb.settings || {}).min_confidence ? 'buy' : 'wait');
+      }
+      const spike = document.getElementById('playbook-spike');
+      if (spike) {
+        spike.textContent = `Spike ${pb.spike_chance}% (${pb.spike_label})`;
+        spike.className = 'radar-badge ' + (pb.spike_chance >= 60 ? 'buy' : 'wait');
+      }
+      const primary = document.getElementById('playbook-primary');
+      if (primary) {
+        primary.textContent = pb.primary
+          ? `Plan: ${pb.primary.symbol} ${pb.primary.direction} (${pb.primary.confidence}%)`
+          : 'Plan: WAIT';
+      }
+
+      const box = document.getElementById('playbook-symbols');
+      if (box) {
+        box.replaceChildren();
+        (pb.symbols || []).forEach(row => box.appendChild(renderPlaybookSymbol(row)));
+      }
+
+      const timeline = document.getElementById('playbook-timeline');
+      if (timeline) {
+        timeline.replaceChildren();
+        (pb.timeline || []).forEach(step => {
+          const el = document.createElement('div');
+          el.className = 'pb-step';
+          const strong = document.createElement('strong');
+          strong.textContent = step.label + ' · ' + formatBd(step.at, true);
+          const text = document.createElement('span');
+          text.textContent = step.action;
+          el.append(strong, text);
+          timeline.appendChild(el);
+        });
+      }
+
+      const note = document.getElementById('playbook-note');
+      if (note) note.textContent = pb.note || '';
+
+      const checklist = document.getElementById('playbook-checklist');
+      if (checklist) {
+        checklist.replaceChildren();
+        (pb.checklist || []).forEach(item => {
+          const li = document.createElement('li');
+          li.textContent = item;
+          checklist.appendChild(li);
+        });
+      }
+    }
+
     function renderSpikeRadar(radar) {
       const card = document.getElementById('spike-radar-card');
       if (!card) return;
@@ -1775,7 +2029,13 @@ HTML_TEMPLATE = """
     async function updateStatus() {
       const requestId = ++latestStatusRequest;
       try {
-        const statusUrl = selectedEventId ? '/api/status?event=' + encodeURIComponent(selectedEventId) : '/api/status';
+        const statusParams = new URLSearchParams();
+        if (selectedEventId) statusParams.set('event', selectedEventId);
+        statusParams.set('risk_mode', playbookSettings.risk_mode);
+        statusParams.set('lead', String(playbookSettings.max_lead_minutes));
+        statusParams.set('min_confidence', String(playbookSettings.min_confidence));
+        statusParams.set('expiry', String(playbookSettings.binary_expiry_seconds));
+        const statusUrl = '/api/status?' + statusParams.toString();
         const res = await fetch(statusUrl);
         const data = await res.json();
         if (requestId !== latestStatusRequest) return;
@@ -1785,6 +2045,7 @@ HTML_TEMPLATE = """
         document.getElementById('event-title').innerText = data.event_title + ' • ' + data.event_time + (data.event_actual ? ' • Actual: ' + data.event_actual : '');
 
         renderQuickNav(data);
+        renderNewsPlaybook(data.news_playbook);
         renderSpikeRadar(data.spike_radar);
 
         // Update Technical vs Fundamental % & Impacted Markets
@@ -2106,6 +2367,8 @@ HTML_TEMPLATE = """
     setInterval(updateStatus, 5000);
     updateStatus();
 
+    applyPlaybookControls();
+    bindPlaybookControls();
     updateRadarSoundLabel();
     const radarSoundBtn = document.getElementById('radar-sound-btn');
     if (radarSoundBtn) radarSoundBtn.addEventListener('click', toggleRadarSound);
@@ -2472,6 +2735,19 @@ def api_status():
       dxy_trends=g_dxy_trends,
       balance=float(paper.get("balance", DEFAULT_PAPER_BALANCE)),
     )
+    news_playbook = compute_news_playbook(
+      target_ev,
+      now,
+      prices=g_prices,
+      atrs=g_atrs,
+      window_moves=g_window_moves,
+      technicals=g_technicals,
+      daily_chg=g_daily_chg,
+      dxy_trends=g_dxy_trends,
+      vix=g_prices.get("VIX"),
+      balance=float(paper.get("balance", DEFAULT_PAPER_BALANCE)),
+      settings=parse_settings(request.args),
+    )
     event_pending = False
     if target_ev and target_ev.get("impact") == "High" and not target_ev.get("actual"):
       event_title = target_ev.get("title", "").upper()
@@ -2527,6 +2803,7 @@ def api_status():
         "analysis": analysis,
         "direction_confirmation": direction_confirmation,
         "spike_radar": spike_radar,
+        "news_playbook": news_playbook,
         "source_links": [
           {"label": "Yahoo Finance market data", "url": "https://finance.yahoo.com/"},
           {"label": "Forex Factory calendar feed", "url": FF_URL},
