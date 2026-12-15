@@ -282,6 +282,19 @@ def _event_key(event):
           return None
       return (event.get("country", "").upper(), event.get("title", ""), event_time.isoformat())
 
+def _pick_target_event(events, now):
+    """Default to the next upcoming event, else the latest released event with an actual."""
+    upcoming = [ev for ev in events if ev["_dt_utc"] >= now]
+    if upcoming:
+        return upcoming[0]
+    released = [
+        ev for ev in events
+        if ev["_dt_utc"] < now and str(ev.get("actual", "")).strip()
+    ]
+    if released:
+        return max(released, key=lambda ev: ev["_dt_utc"])
+    return None
+
 def _merge_calendar_events(existing, incoming):
       merged = {}
       for event in [*existing, *incoming]:
@@ -2107,7 +2120,7 @@ def api_status():
     requested_event_id = request.args.get("event")
     target_ev = next((ev for ev in all_cal if ev.get("event_id") == requested_event_id), None)
     if target_ev is None:
-      target_ev = next((ev for ev in events if ev["_dt_utc"] >= now), None)
+      target_ev = _pick_target_event(events, now)
 
     if target_ev:
         secs_left = (target_ev["_dt_utc"] - now).total_seconds()

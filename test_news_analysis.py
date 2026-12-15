@@ -61,6 +61,22 @@ class NewsAnalysisTests(unittest.TestCase):
             server.g_logged_event_ids = original_ids
             server.g_log_ids_loaded = original_loaded
 
+    def test_default_event_prefers_upcoming_then_latest_released_actual(self):
+        now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+        past_without_actual = {"event_id": "A", "_dt_utc": now - timedelta(hours=2), "actual": ""}
+        past_with_actual = {"event_id": "B", "_dt_utc": now - timedelta(hours=1), "actual": "0.3%"}
+        future = {"event_id": "C", "_dt_utc": now + timedelta(hours=1)}
+
+        self.assertEqual(
+            server._pick_target_event([past_without_actual, past_with_actual, future], now)["event_id"],
+            "C",
+        )
+        self.assertEqual(
+            server._pick_target_event([past_without_actual, past_with_actual], now)["event_id"],
+            "B",
+        )
+        self.assertIsNone(server._pick_target_event([past_without_actual], now))
+
     def test_missing_actual_does_not_create_directional_news_signal(self):
         result = compute_institutional_quant(
             {"title": "CPI m/m", "country": "USD", "forecast": "0.2%", "actual": ""},
