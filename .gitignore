@@ -1,0 +1,11 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Runtime state and history (not source)
+calendar_cache.json
+paper_trading_state.json
+signal_log.jsonl
+scratch/

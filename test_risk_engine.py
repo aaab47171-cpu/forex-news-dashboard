@@ -1,0 +1,144 @@
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from risk_engine import (
+    _number,
+    calculate_position_size,
+    assess_direction_confirmation,
+    classify_dxy_trend,
+    economic_surprise,
+    evaluate_preflight,
+    in_london_new_york_overlap,
+    in_news_blackout,
+    ledger_gate,
+    manage_paper_positions,
+    market_holiday_reason,
+    new_ledger,
+    open_paper_position,
+    record_closed_trade,
+)
+
+
+class RiskEngineTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 11, 13, 14, 15, tzinfo=timezone.utc)
+
+    def test_number_parser_handles_suffixes_commas_and_negatives(self):
+        self.assertEqual(_number("1.2K"), 1200)
+        self.assertEqual(_number("1,234K"), 1234000)
+        self.assertEqual(_number("-0.3%"), -0.3)
+        self.assertEqual(_number("194K"), 194000)
+
+    def test_position_size_respects_risk_and_leverage(self):
+        sizing = calculate_position_size(10000, 1.1, 1.098, 0.0001, 10, notional_per_lot=110000)
+        self.assertEqual(sizing["lots"], 0.09)
+        self.assertLessEqual(sizing["modeled_risk"], 100)
+        self.assertLessEqual(sizing["modeled_leverage"], 1)
+
+    def test_position_size_rejects_risk_above_two_percent(self):
+        with self.assertRaises(ValueError):
+            calculate_position_size(10000, 1.1, 1.098, 0.0001, 10, risk_fraction=0.03)
+
+    def test_dxy_and_actual_forecast_surprise(self):
+        self.assertEqual(classify_dxy_trend([100, 100.2])["trend"], "bullish")
+        self.assertEqual(economic_surprise({"title": "PPI m/m", "actual": "0.4%", "forecast": "0.3%"})["bias"], "bullish")
+        self.assertEqual(economic_surprise({"title": "Unemployment Claims", "actual": "190K", "forecast": "200K"})["bias"], "bullish")
+
+    def test_direction_confirmation_requires_aligned_dxy_and_cross_assets(self):
+        changes = {"EURUSD": -0.2, "GOLD": -0.3, "US10Y": 0.5}
+        confirmed = assess_direction_confirmation("USD STRONG", "bullish", "bullish", changes)
+        self.assertEqual(confirmed["status"], "CONFIRMED")
+
+        mixed = assess_direction_confirmation("USD STRONG", "neutral", "bullish", changes)
+        self.assertEqual(mixed["status"], "NOT CONFIRMED")
+
+        pending = assess_direction_confirmation("USD STRONG", "bullish", "bullish", changes, event_actual_pending=True)
+        self.assertEqual(pending["status"], "WAITING FOR RELEASE DATA")
+
+    def test_news_blackout_and_overlap_session(self):
+        event = {"title": "CPI m/m", "impact": "High", "date": (self.now + timedelta(minutes=15)).isoformat()}
+        self.assertIsNotNone(in_news_blackout([event], self.now))
+        self.assertTrue(in_london_new_york_overlap(self.now))
+        dead_hour = datetime(2026, 11, 13, 2, 0, tzinfo=timezone.utc)
+        self.assertFalse(in_london_new_york_overlap(dead_hour))
+
+    def test_calendar_holiday_blocks_same_new_york_day(self):
+        event = {"title": "US Bank Holiday", "date": "2026-11-13T05:00:00Z"}
+        self.assertIsNotNone(market_holiday_reason([event], self.now))
+
+    def test_preflight_blocks_missing_spread_and_conflicting_release(self):
+        event = {
+            "title": "PPI m/m",
+            "impact": "High",
+            "date": (self.now - timedelta(minutes=15)).isoformat(),
+            "actual": "0.4%",
+            "forecast": "0.3%",
+        }
+        result = evaluate_preflight(
+            symbol="EURUSD",
+            side="long",
+            entry=1.1,
+            stop_loss=1.098,
+            take_profit=1.104,
+            balance=10000,
+            pip_size=0.0001,
+            pip_value_per_lot=10,
+            spread_pips=None,
+            dxy_1h="bearish",
+            dxy_4h="bearish",
+            volume_ratio=1.0,
+            price_vs_vwap="above",
+            events=[event],
+            now=self.now,
+            notional_per_lot=110000,
+        )
+        self.assertFalse(result["allowed"])
+        self.assertTrue(any("spread is required" in reason for reason in result["reasons"]))
+        self.assertTrue(any("actual-vs-forecast" in reason for reason in result["reasons"]))
+
+    def test_break_even_trailing_stop_and_stop_cooldown(self):
+        ledger = new_ledger(10000, self.now)
+        open_paper_position(
+            ledger,
+            symbol="EURUSD",
+            side="long",
+            entry=1.1,
+            stop_loss=1.098,
+            take_profit=1.104,
+            pip_size=0.0001,
+            pip_value_per_lot=10,
+            spread_pips=0.5,
+            now=self.now,
+            notional_per_lot=110000,
+        )
+        manage_paper_positions(ledger, {"EURUSD": 1.102}, self.now + timedelta(minutes=1))
+        self.assertEqual(ledger["positions"][0]["stop_loss"], 1.1)
+        manage_paper_positions(ledger, {"EURUSD": 1.103}, self.now + timedelta(minutes=2))
+        self.assertEqual(ledger["positions"][0]["stop_loss"], 1.101)
+        closed = manage_paper_positions(ledger, {"EURUSD": 1.1005}, self.now + timedelta(minutes=3))
+        self.assertEqual(closed[0]["exit_reason"], "stop")
+        self.assertIsNotNone(ledger["cooldown_until"])
+        self.assertIn("cooldown is active", " ".join(ledger_gate(ledger, self.now + timedelta(minutes=30), ledger["balance"])))
+
+    def test_daily_limits_and_three_loss_lockout(self):
+        loss_ledger = new_ledger(10000, self.now)
+        loss_ledger["balance"] = 9700
+        manage_paper_positions(loss_ledger, {}, self.now)
+        self.assertIsNotNone(loss_ledger["halt_until"])
+        self.assertTrue(any("Daily loss limit" in reason for reason in ledger_gate(loss_ledger, self.now, 9700)))
+
+        profit_ledger = new_ledger(10000, self.now)
+        profit_ledger["balance"] = 10500
+        manage_paper_positions(profit_ledger, {}, self.now)
+        self.assertIsNotNone(profit_ledger["halt_until"])
+        self.assertTrue(any("Daily profit target" in reason for reason in ledger_gate(profit_ledger, self.now, 10500)))
+
+        loss_streak = new_ledger(10000, self.now)
+        for count in range(3):
+            record_closed_trade(loss_streak, -10, self.now + timedelta(hours=count), stopped_out=True)
+        lockout = datetime.fromisoformat(loss_streak["halt_until"])
+        self.assertEqual(lockout, self.now + timedelta(hours=26))
+
+
+if __name__ == "__main__":
+    unittest.main()
