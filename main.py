@@ -33,7 +33,7 @@ from rich.text import Text
 from rich import box
 
 from risk_engine import _number
-from signal_log import append_signal_entry, build_signal_entry
+from signal_log import append_signal_entry, build_signal_entry, build_spot_prices
 
 console = Console()
 
@@ -639,6 +639,12 @@ def _build_cli_signal_entry(ev, res):
         signals=res.get("signals"),
         vix=res.get("vix"),
         vol_regime=res.get("vol_regime"),
+        ev=res.get("ev"),
+        p_win=res.get("p_win"),
+        trap_detected=res.get("trap"),
+        spot_prices=build_spot_prices(res.get("prices")),
+        daily_chg=res.get("daily_chg"),
+        atrs=res.get("atrs"),
     )
 
 

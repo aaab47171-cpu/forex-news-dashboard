@@ -99,6 +99,9 @@ class NewsAnalysisTests(unittest.TestCase):
             "vix": 18.0,
             "vol_regime": "NORMAL VOLATILITY REGIME",
         }
+        prices = {"GOLD": 2000.0, "DXY": 100.0, "EURUSD": 1.1, "USDJPY": 150.0, "US10Y": 4.0, "VIX": 18.0}
+        daily_chg = {"GOLD": -1.0, "DXY": 1.0}
+        atrs = {"GOLD": 2.5}
         cli_result = {
             "z_score": 2.5,
             "score": 20.0,
@@ -106,6 +109,12 @@ class NewsAnalysisTests(unittest.TestCase):
             "signals": {"GOLD": "Bearish bias"},
             "vix": 18.0,
             "vol_regime": "NORMAL VOLATILITY REGIME",
+            "ev": 0.25,
+            "p_win": 0.65,
+            "trap": False,
+            "prices": prices,
+            "daily_chg": daily_chg,
+            "atrs": atrs,
         }
         cli_entry = main._build_cli_signal_entry(event, cli_result)
         self.assertIsNotNone(cli_entry)
@@ -124,17 +133,27 @@ class NewsAnalysisTests(unittest.TestCase):
                 server.g_logged_event_ids = set()
                 server.g_log_ids_loaded = False
 
-                self.assertTrue(server._log_new_actual(event, analysis))
+                self.assertTrue(server._log_new_actual(
+                    event, analysis, prices=prices, daily_chg=daily_chg, atrs=atrs,
+                ))
                 self.assertTrue(main.log_signal(cli_entry))
 
                 server_row = json.loads(server.LOG_FILE.read_text(encoding="utf-8").splitlines()[0])
                 cli_row = json.loads(main.LOG_FILE.read_text(encoding="utf-8").splitlines()[0])
-                self.assertEqual(set(server_row), set(cli_row))
                 self.assertEqual(set(server_row), set(signal_log.SCHEMA_FIELDS))
+                self.assertEqual(set(cli_row), set(signal_log.SCHEMA_FIELDS))
+                self.assertIsNone(server_row["ev"])
+                self.assertIsNone(server_row["p_win"])
+                self.assertIsNone(server_row["trap_detected"])
+                self.assertEqual(cli_row["ev"], 0.25)
+                self.assertEqual(cli_row["p_win"], 0.65)
+                self.assertIs(cli_row["trap_detected"], False)
                 for key in signal_log.SCHEMA_FIELDS:
-                    if key == "timestamp":
+                    if key in {"timestamp", "ev", "p_win", "trap_detected"}:
                         continue
                     self.assertEqual(server_row[key], cli_row[key], key)
+                self.assertEqual(server_row["spot_prices"]["EURUSD"], 1.1)
+                self.assertEqual(server_row["spot_prices"]["USDJPY"], 150.0)
 
                 self.assertTrue(main.log_signal(cli_entry))
                 lines = main.LOG_FILE.read_text(encoding="utf-8").splitlines()

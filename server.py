@@ -33,7 +33,7 @@ from market_intel import (
   compute_technical_snapshot,
   fetch_live_news_feeds,
 )
-from signal_log import append_signal_entry, build_signal_entry
+from signal_log import append_signal_entry, build_signal_entry, build_spot_prices
 
 app = Flask(__name__)
 
@@ -229,7 +229,7 @@ def _ensure_logged_event_ids():
         g_logged_event_ids.update(_load_logged_event_ids())
         g_log_ids_loaded = True
 
-def _log_new_actual(ev, analysis):
+def _log_new_actual(ev, analysis, prices=None, daily_chg=None, atrs=None):
     """Append one signal entry the first time an event's actual release is seen."""
     if not ev or not str(ev.get("actual", "")).strip():
         return False
@@ -254,6 +254,12 @@ def _log_new_actual(ev, analysis):
             signals=analysis.get("signals"),
             vix=analysis.get("vix"),
             vol_regime=analysis.get("vol_regime"),
+            ev=analysis.get("ev"),
+            p_win=analysis.get("p_win"),
+            trap_detected=analysis.get("trap_detected"),
+            spot_prices=build_spot_prices(prices),
+            daily_chg=daily_chg,
+            atrs=atrs,
         )
         if not log_signal(entry):
             return False
@@ -2177,7 +2183,7 @@ def api_status():
       ev_analysis = analysis if target_ev and event_id == target_ev.get("event_id") else compute_institutional_quant(
         ev, g_prices, g_slopes, daily_chg=g_daily_chg, atrs=g_atrs, market_data_fresh=market_data_fresh
       )
-      _log_new_actual(ev, ev_analysis)
+      _log_new_actual(ev, ev_analysis, prices=g_prices, daily_chg=g_daily_chg, atrs=g_atrs)
     ev_country_code = target_ev.get("country", "USD").upper() if target_ev else "USD"
     ev_title_upper = (target_ev.get("title", "") if target_ev else "").upper()
     cluster_events = []
