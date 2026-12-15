@@ -26,6 +26,7 @@ from risk_engine import (
   manage_paper_positions,
   new_ledger,
   open_paper_position,
+  paper_contract,
   paper_equity,
 )
 from market_intel import (
@@ -34,6 +35,7 @@ from market_intel import (
   fetch_live_news_feeds,
 )
 from signal_log import append_signal_entry, build_signal_entry, build_spot_prices
+from spike_radar import compute_spike_radar
 
 app = Flask(__name__)
 
@@ -83,6 +85,7 @@ g_events = []
 g_all_calendar = []
 g_prices = {name: 0.0 for name in PAIRS}
 g_slopes = {name: 0.0 for name in PAIRS}
+g_window_moves = {name: None for name in PAIRS}
 g_daily_chg = {name: 0.0 for name in PAIRS}
 g_atrs = {"GOLD": 1.45, "EURUSD": 0.0003, "USDJPY": 0.04, "USDCAD": 0.0004}
 g_liquidity = {name: {"volume_ratio": None, "vwap": None, "price_vs_vwap": None} for name in PAIRS}
@@ -398,7 +401,7 @@ def background_news_sync():
         time.sleep(600)
 
 def refresh_prices_if_needed():
-    global g_prices, g_slopes, g_daily_chg, g_atrs, g_liquidity, g_price_updated_at, g_dxy_trends, g_dxy_updated_at, g_last_price_fetch, g_last_tech_fetch, g_market_updated_at, g_technicals
+    global g_prices, g_slopes, g_window_moves, g_daily_chg, g_atrs, g_liquidity, g_price_updated_at, g_dxy_trends, g_dxy_updated_at, g_last_price_fetch, g_last_tech_fetch, g_market_updated_at, g_technicals
     now_ts = time.time()
     if now_ts - g_last_price_fetch < 30:
         return
@@ -445,6 +448,12 @@ def refresh_prices_if_needed():
                     sl = float(np.polyfit(x, closes, 1)[0])
                     base = float(closes[0]) if float(closes[0]) != 0 else 1.0
                     g_slopes[name] = sl / base
+
+                window_closes = col_1m.dropna().values.flatten().astype(float)[-11:]
+                if len(window_closes) >= 2 and window_closes[0]:
+                    g_window_moves[name] = round(
+                        ((window_closes[-1] - window_closes[0]) / window_closes[0]) * 100.0, 4
+                    )
 
                 if "High" in df_1m.columns and "Low" in df_1m.columns and "Close" in df_1m.columns:
                     high_s = _series_values(df_1m, "High").astype(float)
@@ -1266,6 +1275,16 @@ HTML_TEMPLATE = """
     .confirmation-status.confirmed { color: var(--green); border-color: var(--green); }
     .confirmation-status.pending { color: var(--gold); border-color: var(--gold); }
     .confirmation-status.unconfirmed { color: var(--red); border-color: var(--red); }
+    .radar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(235px, 1fr)); gap: 10px; }
+    .radar-row { background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.18); border-radius: 10px; padding: 10px 12px; }
+    .radar-row.biggest { border-color: #f59e0b; box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35), 0 0 18px rgba(245, 158, 11, 0.12); }
+    .radar-badge { font-family: 'JetBrains Mono'; font-size: 11px; font-weight: 800; padding: 3px 9px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+    .radar-badge.buy { color: #34d399; border-color: rgba(52, 211, 153, 0.45); background: rgba(16, 185, 129, 0.14); }
+    .radar-badge.sell { color: #f87171; border-color: rgba(248, 113, 113, 0.45); background: rgba(239, 68, 68, 0.14); }
+    .radar-badge.wait { color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); background: rgba(148, 163, 184, 0.10); }
+    .radar-bar { height: 5px; border-radius: 999px; background: rgba(148, 163, 184, 0.18); overflow: hidden; }
+    .radar-bar > div { height: 100%; background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+    #radar-sound-btn { cursor: pointer; font-family: 'JetBrains Mono'; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 8px; background: rgba(245, 158, 11, 0.14); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
     .confirmation-checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; color: #cbd5e1; font: 12px 'JetBrains Mono'; }
     .source-links { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 14px; }
     .source-links a { color: var(--accent); font-size: 12px; font-weight: 700; }
@@ -1300,6 +1319,24 @@ HTML_TEMPLATE = """
 
     <!-- Gold Trader Context Notice -->
     <div class="gold-notice" id="gold-advisory-box" style="display:none;"></div>
+
+    <!-- Pre-News Spike Radar (T-10m -> T-10s) -->
+    <div class="card" id="spike-radar-card" style="display:none; margin-bottom:14px; padding:16px 20px; border:1px solid rgba(245,158,11,0.35); background:linear-gradient(135deg, rgba(28,19,6,0.95), rgba(11,17,32,0.92));">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span style="font-weight:800; font-size:14px; color:#fbbf24;">⚡ PRE-NEWS SPIKE RADAR</span>
+          <span style="font-family:'JetBrains Mono'; font-size:11px; color:#94a3b8;">T-10m → T-10s</span>
+          <span class="radar-badge wait" id="radar-status-badge">ARMED</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:10px;">
+          <span id="radar-clock" style="font-family:'JetBrains Mono'; font-size:16px; font-weight:800; color:#fbbf24;">T-00:00:00</span>
+          <button id="radar-sound-btn" type="button" title="Toggle cockpit beeps">🔊 Sound: ON</button>
+        </div>
+      </div>
+      <div id="radar-expectation" style="font-size:12px; color:#cbd5e1; margin-bottom:10px;">Waiting for forecast/previous expectation…</div>
+      <div class="radar-grid" id="radar-instruments"></div>
+      <div id="radar-note" style="font-size:11px; color:#94a3b8; margin-top:10px; line-height:1.5;"></div>
+    </div>
 
         <!-- Technical vs Fundamental % & Impacted Markets -->
         <div id="tf-breakdown-card" class="card" style="display:none; margin-bottom:14px; padding:16px 20px; border:1px solid rgba(56,189,248,0.25); background:linear-gradient(135deg, rgba(15,23,42,0.92), rgba(30,41,59,0.85));">
@@ -1575,6 +1612,166 @@ HTML_TEMPLATE = """
       });
     }
 
+    // ---- Pre-News Spike Radar (T-10m -> T-10s) ----
+    let radarEventTime = null;
+    let radarLastSecs = null;
+    let radarSoundOn = (localStorage.getItem('radarSound') || 'on') === 'on';
+    const radarBeeped = new Set();
+    let radarAudioCtx = null;
+    const radarBeepMarks = [
+      { secs: 600, key: '10m', beeps: 1 },
+      { secs: 60, key: '1m', beeps: 2 },
+      { secs: 10, key: '10s', beeps: 3 }
+    ];
+
+    function updateRadarSoundLabel() {
+      const btn = document.getElementById('radar-sound-btn');
+      if (btn) btn.textContent = radarSoundOn ? '🔊 Sound: ON' : '🔇 Sound: OFF';
+    }
+
+    function radarAudio() {
+      if (!radarSoundOn) return null;
+      try {
+        if (!radarAudioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return null;
+          radarAudioCtx = new Ctx();
+        }
+        if (radarAudioCtx.state === 'suspended') radarAudioCtx.resume();
+        return radarAudioCtx;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function radarBeep(count) {
+      const ctx = radarAudio();
+      if (!ctx) return;
+      for (let i = 0; i < count; i++) {
+        const start = ctx.currentTime + i * 0.22;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'square';
+        osc.frequency.value = 880;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.22, start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.16);
+        osc.connect(gain).connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.18);
+      }
+    }
+
+    function toggleRadarSound() {
+      radarSoundOn = !radarSoundOn;
+      localStorage.setItem('radarSound', radarSoundOn ? 'on' : 'off');
+      updateRadarSoundLabel();
+      if (radarSoundOn) radarBeep(1);
+    }
+
+    function renderRadarInstrument(row, biggest) {
+      const wrap = document.createElement('div');
+      wrap.className = 'radar-row' + (row.symbol === biggest ? ' biggest' : '');
+
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;';
+      const name = document.createElement('div');
+      name.style.cssText = 'font-weight:800; font-size:13px; color:#e2e8f0;';
+      name.textContent = (row.symbol === biggest ? '🔥 ' : '') + row.symbol;
+      const badge = document.createElement('span');
+      badge.className = 'radar-badge ' + (row.signal === 'BUY' ? 'buy' : row.signal === 'SELL' ? 'sell' : 'wait');
+      badge.textContent = row.signal === 'WAIT' ? 'WAIT' : row.signal + ' ' + row.score;
+      head.append(name, badge);
+      wrap.appendChild(head);
+
+      const stats = document.createElement('div');
+      stats.style.cssText = "font-family:'JetBrains Mono'; font-size:11px; color:#94a3b8; display:flex; flex-direction:column; gap:3px;";
+      const move = (row.move_pct === null || row.move_pct === undefined)
+        ? '—'
+        : (row.move_pct > 0 ? '+' : '') + row.move_pct.toFixed(2) + '%';
+      const atrMove = (row.atr_move === null || row.atr_move === undefined) ? '—' : row.atr_move.toFixed(2) + ' ATR';
+      stats.textContent = '10m: ' + move + ' • ' + atrMove + ' • expected ' + String(row.expected).toUpperCase();
+      wrap.appendChild(stats);
+
+      if (row.signal !== 'WAIT' && row.entry !== null && row.entry !== undefined) {
+        const lv = document.createElement('div');
+        lv.style.cssText = "font-family:'JetBrains Mono'; font-size:11px; color:#cbd5e1; margin-top:6px; line-height:1.6;";
+        lv.textContent = 'Entry ' + row.entry + ' | SL ' + row.sl + ' | TP ' + row.tp + (row.lots ? ' | Lots ' + row.lots : '');
+        wrap.appendChild(lv);
+      }
+
+      const bar = document.createElement('div');
+      bar.className = 'radar-bar';
+      bar.style.marginTop = '7px';
+      const fill = document.createElement('div');
+      fill.style.width = Math.max(0, Math.min(100, row.score || 0)) + '%';
+      bar.appendChild(fill);
+      wrap.appendChild(bar);
+
+      if (row.reasons && row.reasons.length) {
+        const why = document.createElement('div');
+        why.style.cssText = 'font-size:10.5px; color:#94a3b8; margin-top:6px; line-height:1.45;';
+        why.textContent = row.reasons[0];
+        wrap.appendChild(why);
+      }
+      return wrap;
+    }
+
+    function renderSpikeRadar(radar) {
+      const card = document.getElementById('spike-radar-card');
+      if (!card) return;
+      if (!radar || !radar.show) {
+        card.style.display = 'none';
+        radarEventTime = null;
+        radarLastSecs = null;
+        return;
+      }
+      card.style.display = 'block';
+      radarEventTime = radar.window && radar.window.event_time_utc ? Date.parse(radar.window.event_time_utc) : null;
+
+      const badge = document.getElementById('radar-status-badge');
+      if (badge) {
+        badge.textContent = radar.window.status;
+        badge.className = 'radar-badge ' + (radar.window.status === 'LIVE' ? 'buy' : 'wait');
+      }
+      const exp = document.getElementById('radar-expectation');
+      if (exp) {
+        const expectation = radar.expectation || {};
+        exp.textContent = (expectation.detail || 'Expectation unavailable.')
+          + (radar.biggest_move ? ' Biggest move: ' + radar.biggest_move + '.' : '');
+      }
+      const box = document.getElementById('radar-instruments');
+      if (box) {
+        box.replaceChildren();
+        (radar.instruments || []).forEach(row => box.appendChild(renderRadarInstrument(row, radar.biggest_move)));
+      }
+      const note = document.getElementById('radar-note');
+      if (note) note.textContent = radar.note || '';
+    }
+
+    function tickRadarClock() {
+      if (radarEventTime === null || Number.isNaN(radarEventTime)) return;
+      const secs = Math.round((radarEventTime - Date.now()) / 1000);
+      const clock = document.getElementById('radar-clock');
+      if (clock) {
+        const abs = Math.abs(secs);
+        const hh = String(Math.floor(abs / 3600)).padStart(2, '0');
+        const mm = String(Math.floor((abs % 3600) / 60)).padStart(2, '0');
+        const ss = String(abs % 60).padStart(2, '0');
+        clock.textContent = 'T' + (secs >= 0 ? '-' : '+') + hh + ':' + mm + ':' + ss;
+      }
+      radarBeepMarks.forEach(mark => {
+        if (radarLastSecs !== null && radarLastSecs > mark.secs && secs <= mark.secs && secs >= 0) {
+          const key = String(radarEventTime) + ':' + mark.key;
+          if (!radarBeeped.has(key)) {
+            radarBeeped.add(key);
+            radarBeep(mark.beeps);
+          }
+        }
+      });
+      radarLastSecs = secs;
+    }
+
     async function updateStatus() {
       const requestId = ++latestStatusRequest;
       try {
@@ -1588,6 +1785,7 @@ HTML_TEMPLATE = """
         document.getElementById('event-title').innerText = data.event_title + ' • ' + data.event_time + (data.event_actual ? ' • Actual: ' + data.event_actual : '');
 
         renderQuickNav(data);
+        renderSpikeRadar(data.spike_radar);
 
         // Update Technical vs Fundamental % & Impacted Markets
         const tfCard = document.getElementById('tf-breakdown-card');
@@ -1908,6 +2106,12 @@ HTML_TEMPLATE = """
     setInterval(updateStatus, 5000);
     updateStatus();
 
+    updateRadarSoundLabel();
+    const radarSoundBtn = document.getElementById('radar-sound-btn');
+    if (radarSoundBtn) radarSoundBtn.addEventListener('click', toggleRadarSound);
+    window.addEventListener('pointerdown', () => { if (radarSoundOn) radarAudio(); }, { once: true });
+    setInterval(tickRadarClock, 1000);
+
     setInterval(() => {
       const now = new Date();
       document.getElementById('live-time').innerText = now.toLocaleString('en-GB', { timeZone: 'Asia/Dhaka', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }) + ' BD Time';
@@ -1952,15 +2156,7 @@ def _paper_write_auth_error():
   return None
 
 def _paper_contract(symbol, price):
-  if symbol == "EURUSD":
-    return 0.0001, 10.0, 100_000.0
-  if symbol == "USDJPY":
-    return 0.01, (1000.0 / price if price > 0 else 0.0), 100_000.0
-  if symbol == "USDCAD":
-    return 0.0001, (10.0 / price if price > 0 else 0.0), 100_000.0
-  if symbol == "GOLD":
-    return 0.01, 1.0, 100.0
-  return 0.0, 0.0, 0.0
+  return paper_contract(symbol, price)
 
 def _paper_preflight(payload, ledger, now):
   symbol = str(payload.get("symbol", "")).upper().replace("/", "")
@@ -2263,6 +2459,19 @@ def api_status():
         g_daily_chg,
       )
     paper = paper_status(now)
+    spike_radar = compute_spike_radar(
+      target_ev,
+      now,
+      prices=g_prices,
+      atrs=g_atrs,
+      window_moves=g_window_moves,
+      slopes=g_slopes,
+      daily_chg=g_daily_chg,
+      technicals=g_technicals,
+      liquidity=g_liquidity,
+      dxy_trends=g_dxy_trends,
+      balance=float(paper.get("balance", DEFAULT_PAPER_BALANCE)),
+    )
     event_pending = False
     if target_ev and target_ev.get("impact") == "High" and not target_ev.get("actual"):
       event_title = target_ev.get("title", "").upper()
@@ -2317,6 +2526,7 @@ def api_status():
         "previous": prv_val,
         "analysis": analysis,
         "direction_confirmation": direction_confirmation,
+        "spike_radar": spike_radar,
         "source_links": [
           {"label": "Yahoo Finance market data", "url": "https://finance.yahoo.com/"},
           {"label": "Forex Factory calendar feed", "url": FF_URL},

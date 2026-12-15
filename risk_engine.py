@@ -21,6 +21,19 @@ def _aware(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def paper_contract(symbol: str, price: float) -> tuple[float, float, float]:
+    """Return (pip_size, pip_value_per_lot, contract_size) for a paper instrument."""
+    if symbol == "EURUSD":
+        return 0.0001, 10.0, 100_000.0
+    if symbol == "USDJPY":
+        return 0.01, (1000.0 / price if price > 0 else 0.0), 100_000.0
+    if symbol == "USDCAD":
+        return 0.0001, (10.0 / price if price > 0 else 0.0), 100_000.0
+    if symbol == "GOLD":
+        return 0.01, 1.0, 100.0
+    return 0.0, 0.0, 0.0
+
+
 def calculate_position_size(
     balance: float,
     entry: float,
