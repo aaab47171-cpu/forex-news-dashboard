@@ -1,6 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
+import server
 from server import compute_institutional_quant
 
 
@@ -10,6 +11,13 @@ class NewsAnalysisTests(unittest.TestCase):
         self.slopes = {"DXY": 0.0, "EURUSD": 0.0, "GOLD": 0.0, "USDJPY": 0.0}
         self.daily_changes = {"DXY": 1.0, "US10Y": 2.0, "GOLD": -1.0}
         self.atrs = {}
+
+    def test_paper_scope_includes_usdcad_with_correct_contract_math(self):
+        self.assertIn("USDCAD", server.PAPER_SYMBOLS)
+        pip_size, pip_value, contract_size = server._paper_contract("USDCAD", 1.36)
+        self.assertEqual(pip_size, 0.0001)
+        self.assertAlmostEqual(pip_value, 10.0 / 1.36)
+        self.assertEqual(contract_size, 100000.0)
 
     def test_missing_actual_does_not_create_directional_news_signal(self):
         result = compute_institutional_quant(

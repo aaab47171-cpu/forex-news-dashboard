@@ -29,6 +29,34 @@ class RiskEngineTests(unittest.TestCase):
         self.assertEqual(_number("-0.3%"), -0.3)
         self.assertEqual(_number("194K"), 194000)
 
+    def test_fx_volume_gate_is_neutral_but_gold_requires_volume(self):
+        common = dict(balance=10000, events=[], now=self.now, max_spread_pips=1.5, max_leverage=1.0)
+        eur = evaluate_preflight(
+            symbol="EURUSD", side="short", entry=1.1, stop_loss=1.102, take_profit=1.096,
+            pip_size=0.0001, pip_value_per_lot=10, spread_pips=0.5,
+            dxy_1h="bullish", dxy_4h="bullish", volume_ratio=None,
+            price_vs_vwap="at", notional_per_lot=110000, **common,
+        )
+        self.assertTrue(eur["allowed"], eur["reasons"])
+
+        gold = evaluate_preflight(
+            symbol="GOLD", side="short", entry=2000, stop_loss=2005, take_profit=1990,
+            pip_size=0.01, pip_value_per_lot=1, spread_pips=0.5,
+            dxy_1h="bullish", dxy_4h="bullish", volume_ratio=None,
+            price_vs_vwap="at", notional_per_lot=200000, **common,
+        )
+        self.assertFalse(gold["allowed"])
+        self.assertTrue(any("Liquidity" in reason for reason in gold["reasons"]))
+
+    def test_usdcad_is_supported_with_neutral_fx_volume(self):
+        result = evaluate_preflight(
+            symbol="USDCAD", side="long", entry=1.36, stop_loss=1.358, take_profit=1.364,
+            balance=10000, pip_size=0.0001, pip_value_per_lot=7.35, spread_pips=0.5,
+            dxy_1h="bullish", dxy_4h="bullish", volume_ratio=None,
+            price_vs_vwap="above", events=[], now=self.now, notional_per_lot=100000,
+        )
+        self.assertTrue(result["allowed"], result["reasons"])
+
     def test_position_size_respects_risk_and_leverage(self):
         sizing = calculate_position_size(10000, 1.1, 1.098, 0.0001, 10, notional_per_lot=110000)
         self.assertEqual(sizing["lots"], 0.09)

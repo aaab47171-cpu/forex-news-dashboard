@@ -43,6 +43,7 @@ CACHE_FILE = DATA_DIR / "calendar_cache.json"
 LOG_FILE = DATA_DIR / "signal_log.jsonl"
 PAPER_STATE_FILE = DATA_DIR / "paper_trading_state.json"
 DEFAULT_PAPER_BALANCE = 10_000.0
+PAPER_SYMBOLS = {"EURUSD", "USDJPY", "GOLD", "USDCAD"}
 
 FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 UK_TZ = ZoneInfo("Europe/London")
@@ -1865,6 +1866,17 @@ def _paper_write_auth_error():
     return jsonify({"error": "Unauthorized paper write request."}), 401
   return None
 
+def _paper_contract(symbol, price):
+  if symbol == "EURUSD":
+    return 0.0001, 10.0, 100_000.0
+  if symbol == "USDJPY":
+    return 0.01, (1000.0 / price if price > 0 else 0.0), 100_000.0
+  if symbol == "USDCAD":
+    return 0.0001, (10.0 / price if price > 0 else 0.0), 100_000.0
+  if symbol == "GOLD":
+    return 0.01, 1.0, 100.0
+  return 0.0, 0.0, 0.0
+
 def _paper_preflight(payload, ledger, now):
   symbol = str(payload.get("symbol", "")).upper().replace("/", "")
   current_price = float(g_prices.get(symbol, 0.0))
@@ -1872,13 +1884,7 @@ def _paper_preflight(payload, ledger, now):
   entry = requested_entry or current_price
   stop_loss = _float_input(payload, "stop_loss") or 0.0
   take_profit = _float_input(payload, "take_profit") or 0.0
-  defaults = {
-    "EURUSD": (0.0001, 10.0),
-    "USDJPY": (0.01, 1000.0 / current_price if current_price > 0 else 0.0),
-    "GOLD": (0.01, 1.0),
-  }
-  pip_size, pip_value = defaults.get(symbol, (0.0, 0.0))
-  contract_size = {"EURUSD": 100_000.0, "USDJPY": 100_000.0, "GOLD": 100.0}.get(symbol, 0.0)
+  pip_size, pip_value, contract_size = _paper_contract(symbol, current_price)
   notional_per_lot = contract_size * entry if symbol in {"EURUSD", "GOLD"} else contract_size
   spread = _float_input(payload, "spread_pips")
   liquidity = g_liquidity.get(symbol, {})
@@ -1904,8 +1910,8 @@ def _paper_preflight(payload, ledger, now):
     notional_per_lot=notional_per_lot,
     max_leverage=1.0,
   )
-  if symbol not in defaults:
-    result["reasons"].append("This paper module supports EURUSD, USDJPY, and GOLD only.")
+  if symbol not in PAPER_SYMBOLS:
+    result["reasons"].append("This paper module supports EURUSD, USDJPY, USDCAD, and GOLD only.")
   if current_price <= 0:
     result["reasons"].append("Current instrument quote is unavailable.")
   elif requested_entry is not None and abs(requested_entry - current_price) / current_price > 0.001:
@@ -1998,7 +2004,7 @@ def api_paper_open():
       return jsonify(result), 409
     symbol = str(payload["symbol"]).upper().replace("/", "")
     entry = float(payload.get("entry") or result["current_price"])
-    contract_size = {"EURUSD": 100_000.0, "USDJPY": 100_000.0, "GOLD": 100.0}[symbol]
+    pip_size, pip_value, contract_size = _paper_contract(symbol, result["current_price"])
     notional_per_lot = contract_size * entry if symbol in {"EURUSD", "GOLD"} else contract_size
     position = open_paper_position(
       ledger,
@@ -2007,8 +2013,8 @@ def api_paper_open():
       entry=entry,
       stop_loss=float(payload["stop_loss"]),
       take_profit=float(payload["take_profit"]),
-      pip_size=float(0.0001 if symbol == "EURUSD" else 0.01),
-      pip_value_per_lot=float(10.0 if symbol == "EURUSD" else 1000.0 / result["current_price"] if symbol == "USDJPY" else 1.0),
+      pip_size=pip_size,
+      pip_value_per_lot=pip_value,
       spread_pips=float(payload["spread_pips"]),
       now=now,
       risk_fraction=0.01,

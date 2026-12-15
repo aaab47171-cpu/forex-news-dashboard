@@ -278,7 +278,7 @@ def evaluate_preflight(
     elif spread_pips > max_spread_pips:
         reasons.append(f"Spread {spread_pips:.2f} pips exceeds the {max_spread_pips:.2f}-pip limit.")
 
-    if volume_ratio is None or not math.isfinite(volume_ratio) or volume_ratio < 0.5:
+    if symbol == "GOLD" and (volume_ratio is None or not math.isfinite(volume_ratio) or volume_ratio < 0.5):
         reasons.append("Liquidity is too low or volume data is unavailable (minimum volume ratio: 0.50).")
     if price_vs_vwap not in {"above", "below", "at"}:
         reasons.append("VWAP data is unavailable.")
