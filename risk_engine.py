@@ -106,7 +106,20 @@ def assess_direction_confirmation(
     event_actual_pending: bool = False,
 ) -> dict[str, Any]:
     verdict = usd_verdict.upper()
-    direction = "bullish" if verdict == "USD STRONG" else "bearish" if verdict == "USD WEAK" else "neutral"
+    if "USD STRONG" in verdict:
+        direction = "bullish"
+    elif "USD WEAK" in verdict:
+        direction = "bearish"
+    elif "CAD STRONG" in verdict:
+        direction = "bearish"
+    elif "CAD WEAK" in verdict:
+        direction = "bullish"
+    elif "CAD BULLISH" in verdict:
+        direction = "bearish"
+    elif "CAD BEARISH" in verdict:
+        direction = "bullish"
+    else:
+        direction = "neutral"
     checks = {
         "dxy_aligned": direction != "neutral" and dxy_1h.lower() == direction and dxy_4h.lower() == direction,
         "eurusd_confirms": daily_changes.get("EURUSD", 0.0) < -0.05 if direction == "bullish" else daily_changes.get("EURUSD", 0.0) > 0.05 if direction == "bearish" else False,
@@ -168,11 +181,19 @@ def in_news_blackout(events: list[dict[str, Any]], now: datetime, minutes: int =
     return None
 
 
-def latest_news_surprise(events: list[dict[str, Any]], now: datetime, max_age_hours: int = 4) -> dict[str, Any] | None:
+def latest_news_surprise(
+    events: list[dict[str, Any]],
+    now: datetime,
+    max_age_hours: int = 4,
+    currencies: set[str] | None = None,
+) -> dict[str, Any] | None:
     now_utc = _aware(now)
     candidates = []
     for event in events:
         if str(event.get("impact", "")).lower() != "high":
+            continue
+        country = str(event.get("country", "")).upper()
+        if currencies is not None and country not in currencies:
             continue
         try:
             event_time = datetime.fromisoformat(str(event.get("date", "")).replace("Z", "+00:00")).astimezone(timezone.utc)
@@ -182,8 +203,20 @@ def latest_news_surprise(events: list[dict[str, Any]], now: datetime, max_age_ho
         if timedelta(0) <= age <= timedelta(hours=max_age_hours):
             surprise = economic_surprise(event)
             if surprise["bias"] != "unavailable":
-                candidates.append((event_time, {**surprise, "event_time": event_time.isoformat()}))
+                candidates.append((event_time, {**surprise, "country": country, "event_time": event_time.isoformat()}))
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
+def _news_currencies(symbol: str) -> set[str]:
+    """Currencies whose high-impact surprises can drive this instrument."""
+    symbol = symbol.upper().replace("/", "")
+    if symbol == "GOLD":
+        return {"USD"}
+    if symbol in USD_PAIRS:
+        if symbol.startswith("USD"):
+            return {"USD", symbol[3:]}
+        return {"USD", symbol[:3]}
+    return {"USD"}
 
 
 def in_london_new_york_overlap(now: datetime) -> bool:
@@ -297,14 +330,19 @@ def evaluate_preflight(
         reasons.append(holiday_reason)
 
     exposure = usd_exposure(symbol, side)
-    news_surprise = latest_news_surprise(events, now)
+    news_surprise = latest_news_surprise(events, now, currencies=_news_currencies(symbol))
+    news_bias = None
+    if news_surprise:
+        news_bias = news_surprise["bias"]
+        if news_surprise.get("country") != "USD":
+            news_bias = {"bullish": "bearish", "bearish": "bullish"}.get(news_bias, news_bias)
     if exposure:
         trends = {dxy_1h.lower(), dxy_4h.lower()}
         if "unavailable" in trends or "neutral" in trends or len(trends) != 1:
             reasons.append("DXY 1H and 4H trends are unavailable or not aligned.")
         elif exposure != next(iter(trends)):
             reasons.append(f"Trade conflicts with the {next(iter(trends))} DXY trend.")
-        if news_surprise and news_surprise["bias"] in {"bullish", "bearish"} and exposure != news_surprise["bias"]:
+        if news_bias in {"bullish", "bearish"} and exposure != news_bias:
             reasons.append(f"Trade conflicts with the recent {news_surprise['title']} actual-vs-forecast surprise.")
 
     return {

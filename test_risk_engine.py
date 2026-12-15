@@ -2,6 +2,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from risk_engine import (
+    _news_currencies,
     _number,
     calculate_position_size,
     assess_direction_confirmation,
@@ -16,6 +17,7 @@ from risk_engine import (
     new_ledger,
     open_paper_position,
     record_closed_trade,
+    latest_news_surprise,
 )
 
 
@@ -83,6 +85,55 @@ class RiskEngineTests(unittest.TestCase):
         pending = assess_direction_confirmation("USD STRONG", "bullish", "bullish", changes, event_actual_pending=True)
         self.assertEqual(pending["status"], "WAITING FOR RELEASE DATA")
 
+    def test_direction_mapping_covers_cad_cluster_and_provisional_labels(self):
+        changes = {"EURUSD": -0.2, "GOLD": -0.3, "US10Y": 0.5}
+        cases = {
+            "CAD STRONG (USDCAD BEARISH)": "USD bearish",
+            "CAD WEAK (USDCAD BULLISH)": "USD bullish",
+            "CLUSTER CAD BULLISH (58%)": "USD bearish",
+            "CLUSTER CAD BEARISH (58%)": "USD bullish",
+            "PROVISIONAL MARKET BIAS: USD STRONG": "USD bullish",
+            "PROVISIONAL MARKET BIAS: USD WEAK": "USD bearish",
+            "PROVISIONAL MARKET BIAS: NEUTRAL": "No clear direction",
+        }
+        for verdict, expected in cases.items():
+            with self.subTest(verdict=verdict):
+                result = assess_direction_confirmation(verdict, "neutral", "neutral", changes)
+                self.assertEqual(result["direction"], expected)
+
+    def test_latest_news_surprise_filters_by_trade_currency(self):
+        cad_event = {
+            "title": "CAD CPI m/m",
+            "impact": "High",
+            "country": "CAD",
+            "date": (self.now - timedelta(minutes=30)).isoformat(),
+            "actual": "0.5%",
+            "forecast": "0.2%",
+        }
+        self.assertIsNone(latest_news_surprise([cad_event], self.now, currencies={"USD"}))
+        self.assertEqual(latest_news_surprise([cad_event], self.now, currencies={"USD", "CAD"})["country"], "CAD")
+        self.assertEqual(_news_currencies("EURUSD"), {"USD", "EUR"})
+        self.assertEqual(_news_currencies("USDCAD"), {"USD", "CAD"})
+        self.assertEqual(_news_currencies("GOLD"), {"USD"})
+
+    def test_cad_surprise_blocks_wrong_usdcad_side(self):
+        event = {
+            "title": "CAD CPI m/m",
+            "impact": "High",
+            "country": "CAD",
+            "date": (self.now - timedelta(minutes=30)).isoformat(),
+            "actual": "0.5%",
+            "forecast": "0.2%",
+        }
+        result = evaluate_preflight(
+            symbol="USDCAD", side="long", entry=1.36, stop_loss=1.358, take_profit=1.364,
+            balance=10000, pip_size=0.0001, pip_value_per_lot=7.35, spread_pips=0.5,
+            dxy_1h="bullish", dxy_4h="bullish", volume_ratio=None,
+            price_vs_vwap="above", events=[event], now=self.now, notional_per_lot=100000,
+        )
+        self.assertFalse(result["allowed"])
+        self.assertTrue(any("actual-vs-forecast" in reason for reason in result["reasons"]))
+
     def test_news_blackout_and_overlap_session(self):
         event = {"title": "CPI m/m", "impact": "High", "date": (self.now + timedelta(minutes=15)).isoformat()}
         self.assertIsNotNone(in_news_blackout([event], self.now))
@@ -98,6 +149,7 @@ class RiskEngineTests(unittest.TestCase):
         event = {
             "title": "PPI m/m",
             "impact": "High",
+            "country": "USD",
             "date": (self.now - timedelta(minutes=15)).isoformat(),
             "actual": "0.4%",
             "forecast": "0.3%",
