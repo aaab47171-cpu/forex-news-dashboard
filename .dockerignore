@@ -6,3 +6,6 @@ __pycache__
 calendar_cache.json
 signal_log.jsonl
 paper_trading_state.json
+push_keys.json
+push_subscriptions.json
+scratch

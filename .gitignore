@@ -8,4 +8,6 @@ __pycache__/
 calendar_cache.json
 paper_trading_state.json
 signal_log.jsonl
+push_keys.json
+push_subscriptions.json
 scratch/

@@ -525,6 +525,7 @@ def compute_news_playbook(
 
     return {
         **status,
+        "event_id": event.get("event_id"),
         "settings": settings,
         "event": {
             "title": event.get("title"),

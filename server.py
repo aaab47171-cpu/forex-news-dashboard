@@ -36,7 +36,9 @@ from market_intel import (
 )
 from signal_log import append_signal_entry, build_signal_entry, build_spot_prices
 from spike_radar import compute_spike_radar
-from news_playbook import compute_news_playbook, parse_settings
+from news_playbook import DEFAULT_SETTINGS as PLAYBOOK_DEFAULT_SETTINGS, compute_news_playbook, parse_settings
+import alerts
+import push
 
 app = Flask(__name__)
 
@@ -46,6 +48,8 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_FILE = DATA_DIR / "calendar_cache.json"
 LOG_FILE = DATA_DIR / "signal_log.jsonl"
 PAPER_STATE_FILE = DATA_DIR / "paper_trading_state.json"
+PUSH_KEYS_FILE = DATA_DIR / "push_keys.json"
+PUSH_SUBS_FILE = DATA_DIR / "push_subscriptions.json"
 DEFAULT_PAPER_BALANCE = 10_000.0
 PAPER_SYMBOLS = {"EURUSD", "USDJPY", "GOLD", "USDCAD"}
 
@@ -107,6 +111,8 @@ g_log_ids_loaded = False
 g_paper_ledger = None
 g_background_lock = threading.Lock()
 g_background_started = False
+g_alert_lock = threading.Lock()
+g_alert_tracker = {}
 
 def load_paper_ledger():
   try:
@@ -400,6 +406,49 @@ def background_news_sync():
         except Exception:
             pass
         time.sleep(600)
+
+
+def build_live_playbook(now=None, settings=None):
+    """Compute the playbook outside a request so alerts can run headless."""
+    now = now or datetime.now(timezone.utc)
+    with g_cache_lock:
+        events = list(g_events)
+    target_ev = _pick_target_event(events, now)
+    return compute_news_playbook(
+        target_ev,
+        now,
+        prices=g_prices,
+        atrs=g_atrs,
+        window_moves=g_window_moves,
+        technicals=g_technicals,
+        daily_chg=g_daily_chg,
+        dxy_trends=g_dxy_trends,
+        vix=g_prices.get("VIX"),
+        balance=DEFAULT_PAPER_BALANCE,
+        settings=settings or dict(PLAYBOOK_DEFAULT_SETTINGS),
+    )
+
+
+def background_alert_loop():
+    """Post to Discord and web push when the plan or the countdown changes."""
+    notifier = alerts.DiscordNotifier(os.environ.get("DISCORD_WEBHOOK_URL"))
+    while True:
+        try:
+            book = build_live_playbook()
+            if book.get("event_id"):
+                with g_alert_lock:
+                    reasons = alerts.update_tracker(g_alert_tracker, book, time.time())
+                if reasons and (notifier.configured or push.PUSH_AVAILABLE):
+                    if notifier.configured:
+                        notifier.send(alerts.build_discord_payload(book, reasons))
+                    push.notify_all(
+                        PUSH_SUBS_FILE,
+                        PUSH_KEYS_FILE,
+                        alerts.build_push_payload(book, reasons),
+                    )
+        except Exception:
+            pass
+        time.sleep(10)
 
 def refresh_prices_if_needed():
     global g_prices, g_slopes, g_window_moves, g_daily_chg, g_atrs, g_liquidity, g_price_updated_at, g_dxy_trends, g_dxy_updated_at, g_last_price_fetch, g_last_tech_fetch, g_market_updated_at, g_technicals
@@ -1371,6 +1420,14 @@ HTML_TEMPLATE = """
           </select>
         </label>
       </div>
+      <div id="pb-alerts" style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 12px; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.6); border:1px solid rgba(148,163,184,0.18); font-size:11px; color:#94a3b8;">
+        <strong style="color:#e2e8f0;">🔔 ALERTS</strong>
+        <span id="pb-discord-badge" class="radar-badge wait">Discord —</span>
+        <span id="pb-push-badge" class="radar-badge wait">Push —</span>
+        <button id="pb-enable-push" type="button" class="radar-sound-btn" style="display:none;">Enable notifications</button>
+        <button id="pb-test-alert" type="button" class="radar-sound-btn" style="display:none;">Send test</button>
+        <span id="pb-alert-status" style="font-size:10.5px;"></span>
+      </div>
       <div class="radar-grid" id="playbook-symbols"></div>
       <div class="pb-timeline" id="playbook-timeline"></div>
       <ul id="playbook-checklist" style="margin:10px 0 0; padding-left:18px; font-size:11px; color:#cbd5e1; line-height:1.6;"></ul>
@@ -1812,6 +1869,117 @@ HTML_TEMPLATE = """
         const el = document.getElementById(id);
         if (el) el.addEventListener('change', savePlaybookSettings);
       });
+    }
+
+    // ---- Discord + push alerts ----
+    let alertState = { discord: false, push: false, subscribers: 0, publicKey: null };
+
+    function urlBase64ToUint8Array(value) {
+      const padding = '='.repeat((4 - (value.length % 4)) % 4);
+      const raw = atob((value + padding).replace(/-/g, '+').replace(/_/g, '/'));
+      const out = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+      return out;
+    }
+
+    function setAlertStatus(text) {
+      const el = document.getElementById('pb-alert-status');
+      if (el) el.textContent = text || '';
+    }
+
+    async function loadAlertStatus() {
+      try {
+        const response = await fetch('/api/alerts/status', { cache: 'no-store' });
+        if (!response.ok) return;
+        const data = await response.json();
+        alertState = {
+          discord: !!data.discord_configured,
+          push: !!data.push_available,
+          subscribers: data.subscribers || 0,
+          publicKey: data.public_key || null
+        };
+        const discord = document.getElementById('pb-discord-badge');
+        if (discord) {
+          discord.textContent = alertState.discord ? 'Discord ON' : 'Discord OFF';
+          discord.className = 'radar-badge ' + (alertState.discord ? 'buy' : 'wait');
+          discord.title = alertState.discord
+            ? 'DISCORD_WEBHOOK_URL is configured on the server.'
+            : 'Set DISCORD_WEBHOOK_URL on the server to enable Discord alerts.';
+        }
+        const pushBadge = document.getElementById('pb-push-badge');
+        if (pushBadge) {
+          const ready = alertState.push && alertState.publicKey;
+          const count = alertState.subscribers;
+          pushBadge.textContent = ready ? ('Push ' + count + ' device' + (count === 1 ? '' : 's')) : 'Push OFF';
+          pushBadge.className = 'radar-badge ' + (count > 0 ? 'buy' : 'wait');
+        }
+        const enableBtn = document.getElementById('pb-enable-push');
+        if (enableBtn) enableBtn.style.display = (alertState.push && alertState.publicKey && 'Notification' in window && Notification.permission !== 'granted') ? 'inline-block' : 'none';
+        const testBtn = document.getElementById('pb-test-alert');
+        if (testBtn) testBtn.style.display = (alertState.discord || alertState.subscribers > 0) ? 'inline-block' : 'none';
+      } catch (error) {}
+    }
+
+    async function enablePushAlerts() {
+      setAlertStatus('Requesting permission…');
+      try {
+        if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+          setAlertStatus('This browser has no Web Push support. On iPhone, install the app to the Home Screen first.');
+          return;
+        }
+        const permission = await Notification.requestPermission();
+        if (permission !== 'granted') {
+          setAlertStatus('Notification permission was not granted.');
+          return;
+        }
+        if (!alertState.publicKey) {
+          setAlertStatus('Server has no VAPID key yet. Install pywebpush and restart the server.');
+          return;
+        }
+        const registration = await navigator.serviceWorker.ready;
+        const existing = await registration.pushManager.getSubscription();
+        const subscription = existing || await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(alertState.publicKey)
+        });
+        const response = await fetch('/api/push/subscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(subscription)
+        });
+        const result = await response.json();
+        if (!result.ok) {
+          setAlertStatus(result.error || 'Subscription failed.');
+          return;
+        }
+        setAlertStatus('Notifications enabled on this device (' + result.count + ' total).');
+        await loadAlertStatus();
+      } catch (error) {
+        setAlertStatus('Could not enable notifications: ' + error.message);
+      }
+    }
+
+    async function sendTestAlert() {
+      setAlertStatus('Sending test…');
+      try {
+        const response = await fetch('/api/alerts/test', { method: 'POST' });
+        const data = await response.json();
+        if (!response.ok) {
+          setAlertStatus(data.error || 'Test failed.');
+          return;
+        }
+        const pushed = data.push && data.push.sent ? data.push.sent : 0;
+        setAlertStatus('Test sent — Discord: ' + (data.discord_sent ? 'yes' : 'no') + ', push devices: ' + pushed + (data.push && data.push.error ? ' (' + data.push.error + ')' : ''));
+      } catch (error) {
+        setAlertStatus('Test failed: ' + error.message);
+      }
+    }
+
+    function bindAlertControls() {
+      const enableBtn = document.getElementById('pb-enable-push');
+      if (enableBtn) enableBtn.addEventListener('click', enablePushAlerts);
+      const testBtn = document.getElementById('pb-test-alert');
+      if (testBtn) testBtn.addEventListener('click', sendTestAlert);
     }
 
     function formatBd(iso, withSeconds) {
@@ -2369,6 +2537,9 @@ HTML_TEMPLATE = """
 
     applyPlaybookControls();
     bindPlaybookControls();
+    bindAlertControls();
+    loadAlertStatus();
+    setInterval(loadAlertStatus, 60000);
     updateRadarSoundLabel();
     const radarSoundBtn = document.getElementById('radar-sound-btn');
     if (radarSoundBtn) radarSoundBtn.addEventListener('click', toggleRadarSound);
@@ -2391,6 +2562,61 @@ HTML_TEMPLATE = """
 @app.route("/")
 def index():
     return render_template_string(HTML_TEMPLATE)
+
+@app.route("/api/alerts/status")
+def alerts_status():
+  notifier = alerts.DiscordNotifier(os.environ.get("DISCORD_WEBHOOK_URL"))
+  public_key = None
+  if push.PUSH_AVAILABLE:
+    try:
+      public_key = push.ensure_keys(PUSH_KEYS_FILE).get("public_key")
+    except Exception:
+      public_key = None
+  return jsonify({
+    "discord_configured": notifier.configured,
+    "push_available": push.PUSH_AVAILABLE,
+    "public_key": public_key,
+    "subscribers": len(push.load_subscriptions(PUSH_SUBS_FILE)),
+    "server_push": True,
+  })
+
+def _alerts_write_allowed():
+  if request.remote_addr in {"127.0.0.1", "::1"}:
+    return True
+  expected_key = os.environ.get("DASHBOARD_ACCESS_KEY", "")
+  if not expected_key:
+    return False
+  supplied = request.headers.get("X-Dashboard-Key", "")
+  return hmac.compare_digest(supplied, expected_key)
+
+@app.route("/api/alerts/test", methods=["POST"])
+def alerts_test():
+  if not _alerts_write_allowed():
+    return jsonify({"error": "Set DASHBOARD_ACCESS_KEY and send X-Dashboard-Key to test alerts."}), 401
+  book = build_live_playbook()
+  payload = alerts.build_push_payload(book, ["manual test"])
+  discord_sent = alerts.DiscordNotifier(os.environ.get("DISCORD_WEBHOOK_URL")).send(
+    alerts.build_discord_payload(book, ["manual test"])
+  )
+  push_result = push.notify_all(PUSH_SUBS_FILE, PUSH_KEYS_FILE, payload)
+  return jsonify({
+    "ok": discord_sent or push_result.get("sent", 0) > 0,
+    "discord_sent": discord_sent,
+    "push": push_result,
+  })
+
+@app.route("/api/push/subscribe", methods=["POST"])
+def push_subscribe():
+  result = push.add_subscription(PUSH_SUBS_FILE, request.get_json(silent=True) or {})
+  return jsonify(result), (200 if result.get("ok") else 400)
+
+@app.route("/api/push/unsubscribe", methods=["POST"])
+def push_unsubscribe():
+  data = request.get_json(silent=True) or {}
+  endpoint = str(data.get("endpoint", ""))
+  if not endpoint:
+    return jsonify({"ok": False, "error": "endpoint is required"}), 400
+  return jsonify(push.remove_subscription(PUSH_SUBS_FILE, endpoint))
 
 @app.route("/healthz")
 def health_check():
@@ -2861,6 +3087,7 @@ def start_background_tasks():
     threading.Thread(target=background_calendar_sync, daemon=True).start()
     threading.Thread(target=background_news_sync, daemon=True).start()
     threading.Thread(target=background_paper_monitor, daemon=True).start()
+    threading.Thread(target=background_alert_loop, daemon=True).start()
     g_background_started = True
 
 

@@ -113,3 +113,56 @@ docker cp cockpit:/var/data/signal_log.jsonl .
 - [ ] ফোনে Add to Home Screen কাজ করে
 - [ ] `DASHBOARD_ACCESS_KEY` সেট, write endpoint 401/503 দেয়
 - [ ] কয়েক মিনিট পর quote timestamp আপডেট হচ্ছে
+- [ ] `/api/alerts/status` → `discord_configured`, `public_key` আছে
+- [ ] ফোনে **Enable notifications** চেপে `Push 1 device` দেখায়
+
+---
+
+## ৭. Discord + ফোনে notification
+
+### Discord webhook (server-side)
+
+1. Discord → আপনার সার্ভার → **Server Settings → Integrations → Webhooks → New Webhook**
+2. চ্যানেল বেছে **Copy Webhook URL** (দেখতে `https://discord.com/api/webhooks/...`)
+3. সার্ভারে environment variable সেট করুন:
+
+```powershell
+# Windows (বর্তমান PowerShell সেশনে)
+$env:DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/xxxx/yyyy"
+python server.py
+```
+
+```bash
+# Render / VPS / Docker
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/xxxx/yyyy
+```
+
+> Webhook URL কখনো ব্রাউজারে দেওয়া হয় না — শুধু সার্ভার env থেকে পড়ে।
+> URL পাবলিক হলে যেই কেউ ওই চ্যানেলে মেসেজ পাঠাতে পারবে, তাই গোপন রাখুন।
+
+### কখন মেসেজ আসবে
+
+| কী | কখন |
+|---|---|
+| নতুন plan | সার্ভার চালু / নতুন ইভেন্ট সিলেক্ট হলে একবার |
+| Confidence বদল | গড় confidence **≥5 point** বাড়লে বা কমলে (সর্বনিম্ন ২ মিনিট বিরতি) |
+| Direction flip | USD bullish ↔ bearish বা primary instrument বদলালে |
+| Countdown | T-30m, T-10m, T-5m, T-1m, T-10s |
+| Window closed | ইভেন্ট শেষ/actual এলে একবার |
+
+মেসেজে থাকে: direction, confidence, spike chance, প্রতি সিম্বলের SL/TP (pips), sweep risk, binary entry/expiry, আর কেন পাঠানো হলো।
+
+### ফোনে push notification
+
+1. **Android (Chrome):** ড্যাশবোর্ড খুলে **🔔 Enable notifications** চাপুন।
+2. **iOS (Safari, iOS 16.4+):** আগে **Share → Add to Home Screen**, তারপর হোম স্ক্রিনের অ্যাপ খুলে **Enable notifications** চাপুন। (Safari ট্যাবে iOS push কাজ করে না।)
+3. PC (Chrome/Edge): একই বাটন।
+4. `Push N devices` দেখালে সেটআপ ঠিক। **Send test** দিয়ে পরীক্ষা করুন।
+
+**শর্ত:** HTTPS লাগবে (localhost ছাড়া)। Render/VPS-এ Caddy দিলেই হবে।
+VAPID key ও subscriptions `APP_DATA_DIR`-এ থাকে — ডিস্ক persistent রাখলে redeploy-এ ভাঙবে না।
+
+### আলাদা চ্যানেল/একাধিক ডিভাইস
+
+- একই Discord webhook-এ সব alert যাবে; আলাদা চ্যানেল চাইলে আলাদা deployment বা webhook-এ route বদলাতে হবে।
+- সর্বোচ্চ **৫০টি** browser subscription রাখা যায় (`push.py`-তে `MAX_SUBSCRIPTIONS`)।
