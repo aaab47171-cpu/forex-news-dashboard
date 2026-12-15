@@ -1865,7 +1865,7 @@ HTML_TEMPLATE = """
         ));
         if (row.lots) {
           wrap.appendChild(pbLine(
-            `Lots ${row.lots} | Risk $${row.risk_amount} (${Math.round(row.risk_fraction * 1000) / 10}%)`,
+            `Lots ${row.lots} | Risk $${row.risk_amount} (${(row.risk_fraction * 100).toFixed(2)}% of balance)`,
             "font-family:'JetBrains Mono'; font-size:10.5px; color:#94a3b8; margin-top:2px;"
           ));
         }
