@@ -1,0 +1,8 @@
+.git
+.venv
+venv
+__pycache__
+*.py[cod]
+calendar_cache.json
+signal_log.jsonl
+paper_trading_state.json

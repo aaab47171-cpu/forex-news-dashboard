@@ -1,0 +1,20 @@
+{
+  "id": "/",
+  "name": "Risk-First Market Dashboard",
+  "short_name": "Market Check",
+  "description": "USD direction confirmation, economic calendar, and live market context.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#050811",
+  "theme_color": "#050811",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
