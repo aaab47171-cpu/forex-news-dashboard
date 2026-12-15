@@ -4,7 +4,9 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import main
 import server
+import signal_log
 from server import compute_institutional_quant
 
 
@@ -76,6 +78,73 @@ class NewsAnalysisTests(unittest.TestCase):
             "B",
         )
         self.assertIsNone(server._pick_target_event([past_without_actual], now))
+
+    def test_cli_and_dashboard_writers_emit_identical_schema(self):
+        now = datetime(2026, 12, 15, 13, 30, tzinfo=timezone.utc)
+        event = {
+            "event_id": "USD|CPI m/m|2026-12-15T13:30:00+00:00",
+            "title": "CPI m/m",
+            "country": "USD",
+            "date": now.isoformat(),
+            "_dt_utc": now,
+            "forecast": "0.2%",
+            "previous": "0.3%",
+            "actual": "0.5%",
+        }
+        analysis = {
+            "z_score": 2.5,
+            "usd_score": 20.0,
+            "usd_verdict": "USD STRONG",
+            "signals": {"GOLD": "Bearish bias"},
+            "vix": 18.0,
+            "vol_regime": "NORMAL VOLATILITY REGIME",
+        }
+        cli_result = {
+            "z_score": 2.5,
+            "score": 20.0,
+            "verdict": "USD STRONG",
+            "signals": {"GOLD": "Bearish bias"},
+            "vix": 18.0,
+            "vol_regime": "NORMAL VOLATILITY REGIME",
+        }
+        cli_entry = main._build_cli_signal_entry(event, cli_result)
+        self.assertIsNotNone(cli_entry)
+        self.assertEqual(set(cli_entry), set(signal_log.SCHEMA_FIELDS))
+        self.assertEqual(cli_entry["schema_version"], 1)
+        self.assertEqual(cli_entry["event_id"], event["event_id"])
+
+        original_server_file = server.LOG_FILE
+        original_cli_file = main.LOG_FILE
+        original_ids = server.g_logged_event_ids
+        original_loaded = server.g_log_ids_loaded
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                server.LOG_FILE = Path(tmp) / "server.jsonl"
+                main.LOG_FILE = Path(tmp) / "cli.jsonl"
+                server.g_logged_event_ids = set()
+                server.g_log_ids_loaded = False
+
+                self.assertTrue(server._log_new_actual(event, analysis))
+                self.assertTrue(main.log_signal(cli_entry))
+
+                server_row = json.loads(server.LOG_FILE.read_text(encoding="utf-8").splitlines()[0])
+                cli_row = json.loads(main.LOG_FILE.read_text(encoding="utf-8").splitlines()[0])
+                self.assertEqual(set(server_row), set(cli_row))
+                self.assertEqual(set(server_row), set(signal_log.SCHEMA_FIELDS))
+                for key in signal_log.SCHEMA_FIELDS:
+                    if key == "timestamp":
+                        continue
+                    self.assertEqual(server_row[key], cli_row[key], key)
+
+                self.assertTrue(main.log_signal(cli_entry))
+                lines = main.LOG_FILE.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(json.loads(lines[0]), cli_row)
+        finally:
+            server.LOG_FILE = original_server_file
+            main.LOG_FILE = original_cli_file
+            server.g_logged_event_ids = original_ids
+            server.g_log_ids_loaded = original_loaded
 
     def test_missing_actual_does_not_create_directional_news_signal(self):
         result = compute_institutional_quant(

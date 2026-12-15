@@ -33,6 +33,7 @@ from market_intel import (
   compute_technical_snapshot,
   fetch_live_news_feeds,
 )
+from signal_log import append_signal_entry, build_signal_entry
 
 app = Flask(__name__)
 
@@ -192,8 +193,7 @@ def get_historical_std(title):
 
 def log_signal(entry):
     try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        append_signal_entry(LOG_FILE, entry)
         return True
     except Exception as e:
         print(f"[Log error] {e}")
@@ -240,23 +240,21 @@ def _log_new_actual(ev, analysis):
     with g_log_lock:
         if event_id in g_logged_event_ids:
             return False
-        entry = {
-            "schema_version": 1,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "event_id": event_id,
-            "event": ev.get("title", ""),
-            "country": ev.get("country", ""),
-            "release_time": ev.get("date", ""),
-            "forecast": ev.get("forecast", ""),
-            "previous": ev.get("previous", ""),
-            "actual": ev.get("actual", ""),
-            "z_score": analysis.get("z_score"),
-            "usd_score": analysis.get("usd_score"),
-            "verdict": analysis.get("usd_verdict"),
-            "signals": analysis.get("signals"),
-            "vix": analysis.get("vix"),
-            "vol_regime": analysis.get("vol_regime"),
-        }
+        entry = build_signal_entry(
+            event_id=event_id,
+            title=ev.get("title", ""),
+            country=ev.get("country", ""),
+            release_time=ev.get("date", ""),
+            forecast=ev.get("forecast", ""),
+            previous=ev.get("previous", ""),
+            actual=ev.get("actual", ""),
+            z_score=analysis.get("z_score"),
+            usd_score=analysis.get("usd_score"),
+            verdict=analysis.get("usd_verdict"),
+            signals=analysis.get("signals"),
+            vix=analysis.get("vix"),
+            vol_regime=analysis.get("vol_regime"),
+        )
         if not log_signal(entry):
             return False
         g_logged_event_ids.add(event_id)

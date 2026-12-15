@@ -33,6 +33,7 @@ from rich.text import Text
 from rich import box
 
 from risk_engine import _number
+from signal_log import append_signal_entry, build_signal_entry
 
 console = Console()
 
@@ -80,10 +81,11 @@ def get_historical_std(title):
 
 def log_signal(entry):
     try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        append_signal_entry(LOG_FILE, entry)
+        return True
     except Exception as e:
         console.print(f"[dim red]Log write error: {e}[/]")
+        return False
 
 def count_logged_signals():
     if not LOG_FILE.exists(): return 0
@@ -618,6 +620,28 @@ def _format_easy_signal(sig):
     return sig
 
 
+def _build_cli_signal_entry(ev, res):
+    dt = ev.get("_dt_utc") or _event_datetime_utc(ev)
+    if dt is None:
+        return None
+    event_id = f"{ev.get('country', '').upper()}|{ev.get('title', '')}|{dt.isoformat()}"
+    return build_signal_entry(
+        event_id=event_id,
+        title=ev.get("title", ""),
+        country=ev.get("country", ""),
+        release_time=ev.get("date", ""),
+        forecast=ev.get("forecast", ""),
+        previous=ev.get("previous", ""),
+        actual=ev.get("actual", ""),
+        z_score=res.get("z_score"),
+        usd_score=res.get("score"),
+        verdict=res.get("verdict"),
+        signals=res.get("signals"),
+        vix=res.get("vix"),
+        vol_regime=res.get("vol_regime"),
+    )
+
+
 def print_cockpit(ev, res):
     bd_dt = ev["_dt_utc"].astimezone(BST_TZ)
     dt_str = bd_dt.strftime("%d %b • %I:%M %p BD Time")
@@ -688,33 +712,10 @@ def print_cockpit(ev, res):
     log_count = count_logged_signals()
     console.print(f"[dim]📁 Signal logged to signal_log.jsonl  (Logged: {log_count} / 50 signals for loss audit)[/]\n")
 
-    # Append to log
-    log_entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "event": ev.get("title", ""),
-        "release_time": ev.get("date", ""),
-        "forecast": ev.get("forecast", ""),
-        "previous": ev.get("previous", ""),
-        "actual": ev.get("actual", ""),
-        "z_score": res["z_score"],
-        "usd_score": res["score"],
-        "ev": res["ev"],
-        "p_win": res["p_win"],
-        "vix": res["vix"],
-        "trap_detected": res["trap"],
-        "signals": res["signals"],
-        "spot_prices": {
-            "GOLD (GC=F)": round(p.get("GOLD",0), 2),
-            "DXY (DX-Y.NYB)": round(p.get("DXY",0), 2),
-            "EURUSD": round(p.get("EURUSD",0), 4),
-            "USDJPY": round(p.get("USDJPY",0), 2),
-            "US10Y": round(p.get("US10Y",0), 2),
-            "VIX": round(p.get("VIX",0), 2)
-        },
-        "daily_chg": c,
-        "atrs": res["atrs"]
-    }
-    log_signal(log_entry)
+    # Append to log (same canonical schema as the dashboard writer)
+    log_entry = _build_cli_signal_entry(ev, res)
+    if log_entry:
+        log_signal(log_entry)
 
 def main():
     console.print(Panel.fit(
