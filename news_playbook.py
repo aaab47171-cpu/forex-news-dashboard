@@ -171,7 +171,7 @@ def confidence_score(
         score += 5.0
     elif vix is not None and vix > 30.0:
         score -= 6.0
-    return int(round(max(5.0, min(90.0, score))))
+    return int(round(max(5.0, min(85.0, score))))
 
 
 def spike_chance(
@@ -259,6 +259,47 @@ def sweep_risk(
     return {"level": level_risk, "distance_pips": distance_pips, "detail": detail}
 
 
+def manipulation_risk(
+    *,
+    sweep: dict[str, Any],
+    direction: str,
+    technicals: dict[str, Any],
+) -> dict[str, Any]:
+    """Pre-release manipulation-risk score (heuristic) and confidence penalty.
+
+    A stop-run is more likely when price sits close to an obvious 15m level
+    and the oscillator is already stretched in the trade direction.
+    """
+    if direction not in {"BUY", "SELL"}:
+        return {"score": 0, "label": "LOW", "penalty": 0, "flags": []}
+    score = 20
+    flags: list[str] = []
+    level = str(sweep.get("level", "UNKNOWN"))
+    if level == "HIGH":
+        score += 45
+        flags.append("Price is inside the sweep zone; expect a stop-run before continuation.")
+    elif level == "MEDIUM":
+        score += 25
+        flags.append("Nearest 15m level is close; a sweep is possible before TP.")
+    elif level == "UNKNOWN":
+        score += 10
+    try:
+        rsi = float(technicals.get("rsi_14"))
+    except (TypeError, ValueError):
+        rsi = None
+    if rsi is not None and ((direction == "BUY" and rsi >= 70.0) or (direction == "SELL" and rsi <= 30.0)):
+        score += 15
+        flags.append(f"RSI {rsi:.1f} is stretched in the trade direction; chasing a spike is risky.")
+    score = int(min(95, score))
+    if score >= 65:
+        label, penalty = "HIGH", 10
+    elif score >= 45:
+        label, penalty = "MEDIUM", 5
+    else:
+        label, penalty = "LOW", 0
+    return {"score": score, "label": label, "penalty": penalty, "flags": flags}
+
+
 def _levels(
     *,
     symbol: str,
@@ -331,10 +372,24 @@ def _entry_windows(event_dt: datetime, settings: dict[str, Any], confidence: int
     return windows
 
 
-def _binary_plan(event_dt: datetime, settings: dict[str, Any], direction: str, confidence: int) -> dict[str, Any]:
+def _binary_plan(
+    event_dt: datetime,
+    settings: dict[str, Any],
+    direction: str,
+    confidence: int,
+    sweep_level: str = "UNKNOWN",
+) -> dict[str, Any]:
     entry_at = event_dt - timedelta(seconds=settings["binary_lead_seconds"])
     expiry_at = entry_at + timedelta(seconds=settings["binary_expiry_seconds"])
-    allowed = direction in {"BUY", "SELL"} and confidence >= settings["min_confidence"]
+    required = settings["min_confidence"] + 10
+    blocked_reason = ""
+    if direction not in {"BUY", "SELL"}:
+        blocked_reason = "no clear direction"
+    elif sweep_level == "HIGH":
+        blocked_reason = "sweep risk HIGH — first move may be a stop-run"
+    elif confidence < required:
+        blocked_reason = f"needs confidence ≥{required}%"
+    allowed = not blocked_reason
     return {
         "entry_at": _iso(entry_at),
         "expiry_at": _iso(expiry_at),
@@ -342,6 +397,8 @@ def _binary_plan(event_dt: datetime, settings: dict[str, Any], direction: str, c
         "lead_seconds": settings["binary_lead_seconds"],
         "direction": direction,
         "allowed": allowed,
+        "required_confidence": required,
+        "blocked_reason": blocked_reason,
         "note": (
             "Binary settles at expiry with no SL/TP. Skip if the platform blocks "
             "pre-news entries or cuts payout."
@@ -450,7 +507,6 @@ def compute_news_playbook(
             dxy_aligned=dxy_aligned,
             vix=vix,
         )
-        confidences.append(confidence)
         chances.append(chance)
 
         reasons = []
@@ -475,6 +531,12 @@ def compute_news_playbook(
         if sweep["level"] == "HIGH":
             reasons.append(sweep["detail"])
 
+        manip = manipulation_risk(sweep=sweep, direction=direction, technicals=tech)
+        if manip["penalty"]:
+            confidence = max(5, confidence - manip["penalty"])
+        reasons.extend(manip["flags"])
+        confidences.append(confidence)
+
         row: dict[str, Any] = {
             "symbol": symbol,
             "price": round(price, 2 if symbol in ("GOLD", "USDJPY") else 4) if price else None,
@@ -485,6 +547,7 @@ def compute_news_playbook(
             "spike_label": _label(chance),
             "atr_move": round(atr_move, 2) if atr_move is not None else None,
             "sweep_risk": sweep,
+            "manipulation_risk": manip,
             "sl": None,
             "tp": None,
             "unit": "pips",
@@ -514,7 +577,7 @@ def compute_news_playbook(
 
         if event_dt is not None:
             row["entry_windows"] = _entry_windows(event_dt, settings, confidence)
-            row["binary"] = _binary_plan(event_dt, settings, direction, confidence)
+            row["binary"] = _binary_plan(event_dt, settings, direction, confidence, sweep.get("level", "UNKNOWN"))
 
         symbols.append(row)
 

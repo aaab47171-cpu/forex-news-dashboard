@@ -6,6 +6,7 @@ from news_playbook import (
     compute_news_playbook,
     confidence_score,
     instrument_direction,
+    manipulation_risk,
     news_atr,
     parse_settings,
     playbook_status,
@@ -249,6 +250,44 @@ class PlaybookEngineTests(unittest.TestCase):
     def test_binary_expiry_option(self):
         rows = self.rows(self.run_book(settings={"binary_expiry_seconds": 300}))
         self.assertEqual(rows["GOLD"]["binary"]["expiry_at"], "2026-12-15T13:34:30+00:00")
+
+    def test_confidence_score_is_capped_below_certainty(self):
+        expectation = usd_expectation(make_event())
+        score = confidence_score(
+            expectation=expectation, symbol="GOLD", direction="BUY",
+            technical_bias="BUY ▲ (BULLISH)", daily_chg=1.0, dxy_aligned=True, vix=18.0,
+        )
+        self.assertLessEqual(score, 85)
+
+    def test_manipulation_risk_penalizes_sweep_zone_and_stretched_rsi(self):
+        low = manipulation_risk(sweep={"level": "LOW"}, direction="BUY", technicals={})
+        high = manipulation_risk(sweep={"level": "HIGH"}, direction="BUY", technicals={})
+        stretched = manipulation_risk(sweep={"level": "HIGH"}, direction="BUY", technicals={"rsi_14": 78})
+        self.assertEqual(low["penalty"], 0)
+        self.assertEqual(high["label"], "HIGH")
+        self.assertEqual(high["penalty"], 10)
+        self.assertEqual(stretched["score"], 80)
+        self.assertEqual(manipulation_risk(sweep={"level": "LOW"}, direction="WAIT", technicals={})["penalty"], 0)
+
+    def test_high_sweep_blocks_binary_and_lowers_confidence(self):
+        far = self.rows(self.run_book())["GOLD"]
+        near_technicals = {
+            **self.technicals,
+            "GOLD": {**self.technicals["GOLD"], "support": 3698.0},
+        }
+        near = self.rows(self.run_book(technicals=near_technicals))["GOLD"]
+        self.assertEqual(near["sweep_risk"]["level"], "HIGH")
+        self.assertEqual(near["manipulation_risk"]["label"], "HIGH")
+        self.assertEqual(near["confidence"], far["confidence"] - 10)
+        self.assertTrue(far["binary"]["allowed"])
+        self.assertFalse(near["binary"]["allowed"])
+        self.assertIn("sweep", near["binary"]["blocked_reason"])
+
+    def test_binary_requires_ten_points_above_min_confidence(self):
+        row = self.rows(self.run_book(settings={"min_confidence": 75}))["GOLD"]
+        self.assertFalse(row["binary"]["allowed"])
+        self.assertEqual(row["binary"]["required_confidence"], 85)
+        self.assertIn("confidence", row["binary"]["blocked_reason"])
 
     def test_pre_entry_windows_follow_lead_setting(self):
         full = self.rows(self.run_book(settings={"max_lead_minutes": 15}))["GOLD"]["entry_windows"]

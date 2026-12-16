@@ -2,6 +2,7 @@ import unittest
 from datetime import datetime, timezone
 
 import alerts
+from manipulation import VERDICT_INSIDE
 
 
 def make_playbook(**overrides):
@@ -140,6 +141,74 @@ class NotifierTests(unittest.TestCase):
 
     def test_unconfigured_send_is_false(self):
         self.assertFalse(alerts.DiscordNotifier("").send({"content": "x"}))
+
+
+def make_watch(verdicts, status="LIVE", event_id="USD|Core PPI m/m|2026-12-15T13:30:00+00:00"):
+    symbols = [
+        {
+            "symbol": symbol,
+            "phase": "LIVE" if status == "LIVE" else "PRE",
+            "verdict": verdict,
+            "manipulation_score": 80,
+            "manipulation_label": "HIGH",
+            "chase_risk": "HIGH",
+            "advice": "Do not chase; wait for a 1m close outside the range.",
+        }
+        for symbol, verdict in verdicts.items()
+    ]
+    return {
+        "status": status,
+        "event_id": event_id,
+        "headline": "Sweep & reject detected: GOLD — spike was likely a stop-run, not a trend.",
+        "symbols": symbols,
+    }
+
+
+class ManipulationAlertTests(unittest.TestCase):
+    def test_new_verdict_posts_once(self):
+        tracker = {}
+        watch = make_watch({"GOLD": alerts.VERDICT_SWEEP, "EURUSD": VERDICT_INSIDE})
+        self.assertEqual(alerts.update_manipulation_tracker(tracker, watch), ["GOLD sweep & reject (fakeout)"])
+        self.assertEqual(alerts.update_manipulation_tracker(tracker, watch), [])
+
+    def test_verdict_change_posts_again(self):
+        tracker = {}
+        alerts.update_manipulation_tracker(tracker, make_watch({"GOLD": alerts.VERDICT_SWEEP}))
+        reasons = alerts.update_manipulation_tracker(tracker, make_watch({"GOLD": alerts.VERDICT_BREAKOUT}))
+        self.assertEqual(reasons, ["GOLD breakout holding"])
+        reasons = alerts.update_manipulation_tracker(tracker, make_watch({"GOLD": alerts.VERDICT_BREAKDOWN}))
+        self.assertEqual(reasons, ["GOLD breakdown holding"])
+
+    def test_new_event_resets_tracker(self):
+        tracker = {}
+        alerts.update_manipulation_tracker(tracker, make_watch({"GOLD": alerts.VERDICT_SWEEP}))
+        later = make_watch(
+            {"GOLD": alerts.VERDICT_SWEEP},
+            event_id="USD|CPI m/m|2026-12-16T13:30:00+00:00",
+        )
+        self.assertEqual(alerts.update_manipulation_tracker(tracker, later), ["GOLD sweep & reject (fakeout)"])
+
+    def test_pre_or_closed_watch_does_not_post(self):
+        tracker = {}
+        self.assertEqual(alerts.update_manipulation_tracker(tracker, make_watch({"GOLD": alerts.VERDICT_SWEEP}, status="PRE")), [])
+        self.assertEqual(alerts.update_manipulation_tracker(tracker, make_watch({"GOLD": alerts.VERDICT_SWEEP}, status="CLOSED")), [])
+        self.assertEqual(alerts.update_manipulation_tracker(tracker, None), [])
+
+    def test_payloads_include_verdict_symbols(self):
+        watch = make_watch({"GOLD": alerts.VERDICT_SWEEP, "EURUSD": VERDICT_INSIDE})
+        discord = alerts.build_discord_manipulation_payload(make_playbook(), watch, ["GOLD sweep & reject (fakeout)"])
+        embed = discord["embeds"][0]
+        self.assertIn("POST-NEWS WATCH", embed["title"])
+        names = [field["name"] for field in embed["fields"]]
+        self.assertIn("GOLD", names)
+        self.assertNotIn("EURUSD", names)
+        self.assertEqual(embed["color"], alerts.COLOR_RED)
+
+        push = alerts.build_push_manipulation_payload(make_playbook(), watch, ["GOLD sweep & reject (fakeout)"])
+        self.assertLessEqual(len(push["body"]), 400)
+        self.assertIn("GOLD", push["body"])
+        self.assertTrue(push["tag"].startswith("manipulation:"))
+        self.assertEqual(push["url"], "/")
 
 
 if __name__ == "__main__":

@@ -21,24 +21,47 @@ python server.py
 
 ---
 
-## ২. Render (সবচেয়ে সহজ পাবলিক URL)
+## ২. Render ফ্রি প্ল্যান (নিজের personal use-এর জন্য)
 
-Repo-তে `Dockerfile` ও `render.yaml` আগেই আছে।
+Repo-তে `Dockerfile` ও `render.yaml` আছে; **`render.yaml` এখন ফ্রি প্ল্যানের জন্য**
+(কোনো disk নেই, `plan: free`)। ২৪/৭ + disk চাইলে `render-paid.yaml` দেখুন।
 
-1. কোড GitHub-এ পুশ করুন।
-2. Render → **New → Web Service** → repo সিলেক্ট → Runtime **Docker**।
-   `render.yaml` থাকলে **New → Blueprint** দিয়ে সরাসরি deploy করা যায়।
-3. Environment:
-   - `DASHBOARD_ACCESS_KEY` = একটি লম্বা র‍্যান্ডম স্ট্রিং
-     (না দিলে paper write endpoint বন্ধ থাকবে; পড়ার ড্যাশবোর্ড চলবে)।
-   - `APP_DATA_DIR` = `/var/data`
-4. `render.yaml`-এ ১ GB disk mounted আছে — paper state, calendar cache,
-   `signal_log.jsonl` টিকে থাকবে।
-5. Deploy শেষে `https://<name>.onrender.com` পাবেন।
+1. কোড GitHub-এ পুশ করুন (`.env` কখনো পুশ হবে না — git-ignored)।
+2. Render → **New → Blueprint** → repo সিলেক্ট → Apply। (অথবা New → Web Service →
+   Runtime **Docker**, plan **Free**।)
+3. Environment variables (Blueprint-এ `sync: false` দেওয়া আছে, deploy-এর সময় বসবে):
+   - `DISCORD_WEBHOOK_URL` — আপনার Discord webhook
+   - `VAPID_PRIVATE_KEY` — ফোনে push চাইলে (local `push_keys.json`-এর `private_pem`; নিচে দেখুন)
+   - `VAPID_PUBLIC_KEY` — `push_keys.json`-এর `public_key` (না দিলেও private থেকে বের করে নেবে)
+   - `DASHBOARD_ACCESS_KEY` — লম্বা random স্ট্রিং (না দিলে paper write endpoint বন্ধ থাকবে)
+   - `APP_DATA_DIR` = `/tmp/market-dashboard-data` (render.yaml-এ দেওয়াই আছে)
+4. Deploy শেষে `https://<name>.onrender.com` পাবেন।
+5. Discord থেকে টেস্ট করতে: `/api/alerts/test` POST (localhost নয় বলে `X-Dashboard-Key` লাগবে)।
+   অথবা হোম স্ক্রিনের অ্যাপে **Enable notifications** চেপে **Send test**।
 
-**ফ্রি প্ল্যানের সীমা:** ১৫ মিনিট নিষ্ক্রিয় থাকলে sleep করে (প্রথম লোড ধীর),
-আর free tier-এ persistent disk নেই — ledger/log রিসেট হতে পারে।
-সারাক্ষণ চালাতে `starter` প্ল্যান বা VPS ব্যবহার করুন।
+**ফ্রি প্ল্যানের সীমা (গুরুত্বপূর্ণ):**
+- ১৫ মিনিট নিষ্ক্রিয় থাকলে সার্ভিস sleep করে → প্রথম লোড ধীর, আর **ঘুমানোর সময়
+  Discord alert / countdown message আসবে না**। বাইরের cron/pinger (যেমন cron-job.org)
+  দিয়ে প্রতি ৫–১০ মিনিট `/healthz` হিট করলে সাধারণত জেগে থাকে (Render-এর current
+  limit নিজে যাচাই করুন)।
+- persistent disk নেই → restart/redeploy-এ paper ledger, calendar cache, push
+  subscriptions মুছে যেতে পারে (VAPID key env দিলে key বদলাবে না, তাই শুধু
+  notification আবার enable করতে হবে)।
+- ২৪/৭ নিশ্চিত alert চাইলে: নিজের PC-তে Cloudflare Tunnel, অথবা
+  Oracle Cloud Always Free / ছোট VPS (সেকশন ৩), অথবা `render-paid.yaml` (starter + disk)।
+
+### PC থেকেই ফ্রি HTTPS (Cloudflare Tunnel)
+
+PC চালু থাকলে ওয়েবসাইট + Discord alert সব একসাথে ফ্রি ও স্থিতিশীল:
+
+```powershell
+# একবার: cloudflared ডাউনলোড/ইনস্টল করে
+cloudflared tunnel --url http://127.0.0.1:5000
+```
+
+টার্মিনালে পাওয়া `https://xxxx.trycloudflare.com` URL ফোন/PC-তে খুলুন — PWA
+ইনস্টল ও push notification দুটোই HTTPS-এ কাজ করবে। (quick tunnel-এর URL প্রতিবার
+বদলায়; স্থায়ী ডোমেইন চাইলে free Cloudflare account + named tunnel।)
 
 ### ফোনে অ্যাপের মতো ইনস্টল
 
@@ -124,10 +147,15 @@ docker cp cockpit:/var/data/signal_log.jsonl .
 
 1. Discord → আপনার সার্ভার → **Server Settings → Integrations → Webhooks → New Webhook**
 2. চ্যানেল বেছে **Copy Webhook URL** (দেখতে `https://discord.com/api/webhooks/...`)
-3. সার্ভারে environment variable সেট করুন:
+3. সার্ভারে webhook দিন — লোকাল Windows-এ **`.env` ফাইল** (git-ignored) সবচেয়ে সহজ:
+
+```
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/xxxx/yyyy
+```
+
+`server.py` নিজেই `.env` পড়ে (ইতিমধ্যে আপনার webhook বসানো আছে)। অথবা env var:
 
 ```powershell
-# Windows (বর্তমান PowerShell সেশনে)
 $env:DISCORD_WEBHOOK_URL = "https://discord.com/api/webhooks/xxxx/yyyy"
 python server.py
 ```
@@ -148,6 +176,7 @@ DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/xxxx/yyyy
 | Confidence বদল | গড় confidence **≥5 point** বাড়লে বা কমলে (সর্বনিম্ন ২ মিনিট বিরতি) |
 | Direction flip | USD bullish ↔ bearish বা primary instrument বদলালে |
 | Countdown | T-30m, T-10m, T-5m, T-1m, T-10s |
+| **Post-news manipulation** | Release-এর পর কোনো সিম্বলে **SWEEP & REJECT (FAKEOUT)**, **BREAKOUT HOLD** বা **BREAKDOWN HOLD** ধরা পড়লে (প্রতি verdict-এ একবার) |
 | Window closed | ইভেন্ট শেষ/actual এলে একবার |
 
 মেসেজে থাকে: direction, confidence, spike chance, প্রতি সিম্বলের SL/TP (pips), sweep risk, binary entry/expiry, আর কেন পাঠানো হলো।
@@ -161,6 +190,11 @@ DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/xxxx/yyyy
 
 **শর্ত:** HTTPS লাগবে (localhost ছাড়া)। Render/VPS-এ Caddy দিলেই হবে।
 VAPID key ও subscriptions `APP_DATA_DIR`-এ থাকে — ডিস্ক persistent রাখলে redeploy-এ ভাঙবে না।
+
+**ফ্রি হোস্টে (disk ছাড়া) push টেকাতে:** লোকাল `push_keys.json` খুলে `private_pem`
+ও `public_key`-এর মান Render env-এ `VAPID_PRIVATE_KEY` / `VAPID_PUBLIC_KEY` হিসেবে দিন
+(private PEM-এ নতুন লাইন থাকলে `\n` হিসেবে এক লাইনে দিন)। Render-এ `push_keys.json`
+না থাকলেও env থেকে একই key ব্যবহার হবে।
 
 ### আলাদা চ্যানেল/একাধিক ডিভাইস
 

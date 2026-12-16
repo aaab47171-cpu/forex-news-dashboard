@@ -62,7 +62,29 @@ def generate_vapid_keys() -> dict[str, str]:
     return {"private_pem": private_pem, "public_key": _b64url(public_point)}
 
 
+def _public_from_private(private_pem: str) -> str | None:
+    try:
+        from cryptography.hazmat.primitives import serialization
+
+        private_key = serialization.load_pem_private_key(private_pem.encode("ascii"), password=None)
+        public_point = private_key.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        return _b64url(public_point)
+    except Exception:
+        return None
+
+
 def ensure_keys(path: Path) -> dict[str, str]:
+    """Prefer env VAPID keys (needed on free hosts without a persistent disk)."""
+    env_private = os.environ.get("VAPID_PRIVATE_KEY", "").strip().replace("\\n", "\n")
+    env_public = os.environ.get("VAPID_PUBLIC_KEY", "").strip()
+    if env_private:
+        public_key = env_public or _public_from_private(env_private) or ""
+        if public_key:
+            return {"private_pem": env_private, "public_key": public_key}
+
     keys = _read_json(path, {})
     if not isinstance(keys, dict) or "private_pem" not in keys or "public_key" not in keys:
         keys = generate_vapid_keys()

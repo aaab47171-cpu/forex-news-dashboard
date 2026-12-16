@@ -12,6 +12,10 @@ from typing import Any
 
 import requests
 
+from manipulation import VERDICT_BREAKDOWN, VERDICT_BREAKOUT, VERDICT_SWEEP
+
+POST_NEWS_VERDICTS = (VERDICT_SWEEP, VERDICT_BREAKOUT, VERDICT_BREAKDOWN)
+
 ALERT_OFFSETS = {
     1800: "T-30m",
     600: "T-10m",
@@ -103,6 +107,89 @@ def update_tracker(tracker: dict[str, Any], playbook: dict[str, Any], now_ts: fl
     tracker["last_seconds"] = seconds
     tracker["last_status"] = playbook.get("status")
     return reasons
+
+
+def update_manipulation_tracker(tracker: dict[str, Any], watch: dict[str, Any] | None) -> list[str]:
+    """Return reasons when a symbol newly shows a sweep/fakeout or range hold."""
+    reasons: list[str] = []
+    if not watch or watch.get("status") != "LIVE":
+        return reasons
+    event_id = watch.get("event_id")
+    if tracker.get("manip_event_id") != event_id:
+        tracker["manip_event_id"] = event_id
+        tracker["manip_verdicts"] = {}
+    seen = tracker.setdefault("manip_verdicts", {})
+    for row in watch.get("symbols", []):
+        if row.get("phase") != "LIVE":
+            continue
+        verdict = row.get("verdict")
+        if verdict not in POST_NEWS_VERDICTS:
+            continue
+        symbol = row.get("symbol")
+        if seen.get(symbol) == verdict:
+            continue
+        seen[symbol] = verdict
+        if verdict == VERDICT_SWEEP:
+            reasons.append(f"{symbol} sweep & reject (fakeout)")
+        elif verdict == VERDICT_BREAKOUT:
+            reasons.append(f"{symbol} breakout holding")
+        elif verdict == VERDICT_BREAKDOWN:
+            reasons.append(f"{symbol} breakdown holding")
+    return reasons
+
+
+def build_discord_manipulation_payload(
+    playbook: dict[str, Any],
+    watch: dict[str, Any],
+    reasons: list[str],
+) -> dict[str, Any]:
+    """Discord alert for the post-release sweep/fakeout watch."""
+    event = playbook.get("event") or {}
+    rejected = any("sweep" in reason for reason in reasons)
+    fields = [{"name": "Headline", "value": (watch.get("headline") or "Post-news watch")[:1024], "inline": False}]
+    for row in watch.get("symbols", []):
+        if row.get("verdict") not in POST_NEWS_VERDICTS:
+            continue
+        value = (
+            f"{row.get('verdict')} • manip {row.get('manipulation_score')}/100 ({row.get('manipulation_label')}) "
+            f"• chase {row.get('chase_risk')}\n{row.get('advice')}"
+        )
+        fields.append({"name": row.get("symbol", "?"), "value": value[:1024], "inline": False})
+    return {
+        "username": DISCORD_USERNAME,
+        "embeds": [
+            {
+                "title": f"POST-NEWS WATCH • {event.get('country', 'USD')} {event.get('title', 'Event')}",
+                "description": " | ".join(reasons)[:400],
+                "color": COLOR_RED if rejected else COLOR_GOLD,
+                "fields": fields[:25],
+                "footer": {"text": "Sweep/fakeout heuristic from 1m candles, not financial advice"},
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+
+
+def build_push_manipulation_payload(
+    playbook: dict[str, Any],
+    watch: dict[str, Any],
+    reasons: list[str],
+) -> dict[str, Any]:
+    """Small post-release push payload for the service worker."""
+    event = playbook.get("event") or {}
+    lines = [watch.get("headline") or ""]
+    for row in watch.get("symbols", []):
+        if row.get("verdict") not in POST_NEWS_VERDICTS:
+            continue
+        lines.append(f"{row.get('symbol')}: {row.get('verdict')} ({row.get('manipulation_score')}/100)")
+    lines.append(" | ".join(reasons))
+    body = "\n".join(line for line in lines if line)
+    return {
+        "title": f"POST-NEWS WATCH • {event.get('country', 'USD')} {event.get('title', 'News')}",
+        "body": body[:400],
+        "tag": f"manipulation:{watch.get('event_id') or event.get('title')}",
+        "url": "/",
+    }
 
 
 def _color(playbook: dict[str, Any]) -> int:

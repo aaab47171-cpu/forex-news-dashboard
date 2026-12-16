@@ -37,8 +37,30 @@ from market_intel import (
 from signal_log import append_signal_entry, build_signal_entry, build_spot_prices
 from spike_radar import compute_spike_radar
 from news_playbook import DEFAULT_SETTINGS as PLAYBOOK_DEFAULT_SETTINGS, compute_news_playbook, parse_settings
+from manipulation import compute_manipulation_watch
 import alerts
 import push
+
+
+def load_local_env():
+  """Read KEY=VALUE pairs from a local, git-ignored .env without overriding env vars."""
+  env_file = Path(__file__).resolve().parent / ".env"
+  try:
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+  except OSError:
+    return
+  for raw in lines:
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+      continue
+    key, value = line.split("=", 1)
+    key = key.strip()
+    value = value.strip().strip('"').strip("'")
+    if key and key not in os.environ:
+      os.environ[key] = value
+
+
+load_local_env()
 
 app = Flask(__name__)
 
@@ -94,6 +116,7 @@ g_window_moves = {name: None for name in PAIRS}
 g_daily_chg = {name: 0.0 for name in PAIRS}
 g_atrs = {"GOLD": 1.45, "EURUSD": 0.0003, "USDJPY": 0.04, "USDCAD": 0.0004}
 g_liquidity = {name: {"volume_ratio": None, "vwap": None, "price_vs_vwap": None} for name in PAIRS}
+g_candles = {name: [] for name in PAIRS}
 g_price_updated_at = {name: None for name in PAIRS}
 g_dxy_trends = {"1h": {"trend": "unavailable", "change_percent": None}, "4h": {"trend": "unavailable", "change_percent": None}}
 g_dxy_updated_at = None
@@ -429,29 +452,63 @@ def build_live_playbook(now=None, settings=None):
     )
 
 
+def build_live_manipulation_watch(book, now=None):
+    """Compute the post-release sweep/fakeout watch for the alert loop."""
+    now = now or datetime.now(timezone.utc)
+    event_dt = None
+    event_time = book.get("event_time_utc")
+    if event_time:
+        try:
+            event_dt = datetime.fromisoformat(event_time)
+        except ValueError:
+            event_dt = None
+    event = {"event_id": book.get("event_id"), "_dt_utc": event_dt}
+    directions = {row["symbol"]: row["direction"] for row in book.get("symbols", [])}
+    return compute_manipulation_watch(
+        event,
+        now,
+        candles=g_candles,
+        prices=g_prices,
+        atrs=g_atrs,
+        directions=directions,
+    )
+
+
 def background_alert_loop():
     """Post to Discord and web push when the plan or the countdown changes."""
     notifier = alerts.DiscordNotifier(os.environ.get("DISCORD_WEBHOOK_URL"))
     while True:
         try:
             book = build_live_playbook()
+            watch = build_live_manipulation_watch(book)
+            reasons = []
+            manip_reasons = []
             if book.get("event_id"):
                 with g_alert_lock:
                     reasons = alerts.update_tracker(g_alert_tracker, book, time.time())
-                if reasons and (notifier.configured or push.PUSH_AVAILABLE):
-                    if notifier.configured:
-                        notifier.send(alerts.build_discord_payload(book, reasons))
-                    push.notify_all(
-                        PUSH_SUBS_FILE,
-                        PUSH_KEYS_FILE,
-                        alerts.build_push_payload(book, reasons),
-                    )
+                    manip_reasons = alerts.update_manipulation_tracker(g_alert_tracker, watch)
+            if reasons and (notifier.configured or push.PUSH_AVAILABLE):
+                if notifier.configured:
+                    notifier.send(alerts.build_discord_payload(book, reasons))
+                push.notify_all(
+                    PUSH_SUBS_FILE,
+                    PUSH_KEYS_FILE,
+                    alerts.build_push_payload(book, reasons),
+                )
+            if manip_reasons and (notifier.configured or push.PUSH_AVAILABLE):
+                if notifier.configured:
+                    notifier.send(alerts.build_discord_manipulation_payload(book, watch, manip_reasons))
+                push.notify_all(
+                    PUSH_SUBS_FILE,
+                    PUSH_KEYS_FILE,
+                    alerts.build_push_manipulation_payload(book, watch, manip_reasons),
+                )
         except Exception:
             pass
         time.sleep(10)
 
 def refresh_prices_if_needed():
-    global g_prices, g_slopes, g_window_moves, g_daily_chg, g_atrs, g_liquidity, g_price_updated_at, g_dxy_trends, g_dxy_updated_at, g_last_price_fetch, g_last_tech_fetch, g_market_updated_at, g_technicals
+    global g_prices, g_slopes, g_window_moves, g_daily_chg, g_atrs, g_liquidity, g_candles, g_price_updated_at, g_dxy_trends, g_dxy_updated_at, g_last_price_fetch, g_last_tech_fetch, g_market_updated_at, g_technicals
     now_ts = time.time()
     if now_ts - g_last_price_fetch < 30:
         return
@@ -504,6 +561,30 @@ def refresh_prices_if_needed():
                     g_window_moves[name] = round(
                         ((window_closes[-1] - window_closes[0]) / window_closes[0]) * 100.0, 4
                     )
+
+                try:
+                    ohlc = pd.concat(
+                        [
+                            _series_values(df_1m, "Open").rename("open"),
+                            _series_values(df_1m, "High").rename("high"),
+                            _series_values(df_1m, "Low").rename("low"),
+                            _series_values(df_1m, "Close").rename("close"),
+                        ],
+                        axis=1,
+                    ).dropna().tail(90)
+                    stamps = pd.to_datetime(ohlc.index, utc=True)
+                    g_candles[name] = [
+                        {
+                            "time": stamp.to_pydatetime(),
+                            "open": float(values.open),
+                            "high": float(values.high),
+                            "low": float(values.low),
+                            "close": float(values.close),
+                        }
+                        for stamp, values in zip(stamps, ohlc.itertuples(index=False))
+                    ]
+                except Exception:
+                    pass
 
                 if "High" in df_1m.columns and "Low" in df_1m.columns and "Close" in df_1m.columns:
                     high_s = _series_values(df_1m, "High").astype(float)
@@ -575,7 +656,8 @@ def _compute_tech_fund_breakdown(country, is_inv, fc, prv_raw, act, z_score, pri
         )
         tech_raw = (htf_score * 0.65) + (micro_score * 0.35)
 
-    tech_pct = int(round(max(50.0, min(95.0, 50.0 + abs(tech_raw) * 0.85))))
+    # Heuristic model score capped at 85: this is not a calibrated win probability.
+    tech_pct = int(round(max(50.0, min(85.0, 50.0 + abs(tech_raw) * 0.85))))
     if tech_raw > 6.0:
         tech_bias = f"{c} Bullish"
     elif tech_raw < -6.0:
@@ -597,7 +679,7 @@ def _compute_tech_fund_breakdown(country, is_inv, fc, prv_raw, act, z_score, pri
     else:
         fund_raw = (yield_daily * 12.0) - (gold_daily * 8.0)
 
-    fund_pct = int(round(max(50.0, min(95.0, 50.0 + abs(fund_raw) * 0.85))))
+    fund_pct = int(round(max(50.0, min(85.0, 50.0 + abs(fund_raw) * 0.85))))
     if fund_raw > 5.0:
         fund_bias = f"{c} Bullish"
     elif fund_raw < -5.0:
@@ -608,11 +690,12 @@ def _compute_tech_fund_breakdown(country, is_inv, fc, prv_raw, act, z_score, pri
     # Combined prediction %
     same_dir = (tech_raw > 6.0 and fund_raw > 5.0) or (tech_raw < -6.0 and fund_raw < -5.0)
     if same_dir:
-        combined_pct = int(round(min(96.0, (tech_pct * 0.5 + fund_pct * 0.5) + 6.0)))
+        combined_pct = int(round(min(85.0, (tech_pct * 0.5 + fund_pct * 0.5) + 6.0)))
     else:
         combined_pct = int(round(tech_pct * 0.5 + fund_pct * 0.5))
 
     return {
+        "score_is_heuristic": True,
         "technical_pct": tech_pct,
         "technical_bias": tech_bias,
         "fundamental_pct": fund_pct,
@@ -1434,6 +1517,20 @@ HTML_TEMPLATE = """
       <div id="playbook-note" style="font-size:11px; color:#94a3b8; margin-top:8px; line-height:1.5;"></div>
     </div>
 
+    <!-- Post-News Manipulation / Sweep Watch -->
+    <div class="card" id="manip-card" style="display:none; margin-bottom:14px; padding:16px 20px; border:1px solid rgba(248,113,113,0.35); background:linear-gradient(135deg, rgba(32,10,16,0.95), rgba(11,17,32,0.92));">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+          <span style="font-weight:800; font-size:14px; color:#f87171;">🕵️ MANIPULATION / SWEEP WATCH</span>
+          <span class="radar-badge wait" id="manip-status">PRE</span>
+        </div>
+        <span id="manip-timing" style="font-family:'JetBrains Mono'; font-size:11px; color:#94a3b8;"></span>
+      </div>
+      <div id="manip-headline" style="font-size:12px; color:#fecaca; margin-bottom:10px; line-height:1.5;"></div>
+      <div class="radar-grid" id="manip-symbols"></div>
+      <div id="manip-note" style="font-size:11px; color:#94a3b8; margin-top:10px; line-height:1.5;"></div>
+    </div>
+
     <!-- Pre-News Spike Radar (T-10m -> T-10s) -->
     <div class="card" id="spike-radar-card" style="display:none; margin-bottom:14px; padding:16px 20px; border:1px solid rgba(245,158,11,0.35); background:linear-gradient(135deg, rgba(28,19,6,0.95), rgba(11,17,32,0.92));">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
@@ -1455,8 +1552,8 @@ HTML_TEMPLATE = """
         <!-- Technical vs Fundamental % & Impacted Markets -->
         <div id="tf-breakdown-card" class="card" style="display:none; margin-bottom:14px; padding:16px 20px; border:1px solid rgba(56,189,248,0.25); background:linear-gradient(135deg, rgba(15,23,42,0.92), rgba(30,41,59,0.85));">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-bottom:12px;">
-            <span style="font-weight:700; font-size:14px; color:#e2e8f0;">📊 Technical vs Fundamental Analysis (%)</span>
-            <span id="tf-combined-badge" style="font-family:'JetBrains Mono'; font-size:13px; font-weight:700; padding:4px 12px; border-radius:999px; background:rgba(56,189,248,0.18); color:#38bdf8; border:1px solid rgba(56,189,248,0.4);">Combined: —%</span>
+            <span style="font-weight:700; font-size:14px; color:#e2e8f0;">📊 Technical vs Fundamental Model Score (heuristic, not win probability)</span>
+            <span id="tf-combined-badge" style="font-family:'JetBrains Mono'; font-size:13px; font-weight:700; padding:4px 12px; border-radius:999px; background:rgba(56,189,248,0.18); color:#38bdf8; border:1px solid rgba(56,189,248,0.4);">Model score: —%</span>
           </div>
           <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:14px; margin-bottom:12px;">
             <div style="background:rgba(15,23,42,0.6); padding:12px; border-radius:10px; border:1px solid rgba(148,163,184,0.15);">
@@ -2046,12 +2143,21 @@ HTML_TEMPLATE = """
         : `Sweep risk: ${sweep.level}` + (sweep.distance_pips !== null && sweep.distance_pips !== undefined ? ` (${sweep.distance_pips} ${row.unit} to level)` : '');
       wrap.appendChild(pbLine(sweepText + (sweep.detail ? ' — ' + sweep.detail : ''), `font-family:'JetBrains Mono'; font-size:10.5px; margin-top:5px; ${sweepClass}`));
 
+      const manip = row.manipulation_risk || {};
+      if (manip.score !== undefined && manip.score !== null) {
+        const manipClass = 'pb-sweep-' + String(manip.label || 'low').toLowerCase();
+        wrap.appendChild(pbLine(
+          `Manipulation risk: ${manip.label} (${manip.score}/100)` + (manip.penalty ? ` — confidence −${manip.penalty}%` : ''),
+          `font-family:'JetBrains Mono'; font-size:10.5px; margin-top:4px; ${manipClass}`
+        ));
+      }
+
       const binary = row.binary || {};
       if (binary.entry_at) {
         const mins = Math.round((binary.expiry_seconds || 60) / 60);
         wrap.appendChild(pbLine(
-          `Binary: ${formatBd(binary.entry_at, true)} → ${formatBd(binary.expiry_at, true)} (${mins}m)` + (binary.allowed ? ' ✓' : ' — needs confidence'),
-          "font-family:'JetBrains Mono'; font-size:10.5px; color:#cbd5e1; margin-top:5px;"
+          `Binary: ${formatBd(binary.entry_at, true)} → ${formatBd(binary.expiry_at, true)} (${mins}m)` + (binary.allowed ? ' ✓' : ' — blocked: ' + (binary.blocked_reason || 'rule not met')),
+          "font-family:'JetBrains Mono'; font-size:10.5px; margin-top:5px; " + (binary.allowed ? 'color:#cbd5e1;' : 'color:#fbbf24;')
         ));
       }
 
@@ -2139,6 +2245,110 @@ HTML_TEMPLATE = """
       }
     }
 
+    // ---- Post-News Manipulation / Sweep Watch ----
+    function formatMmss(totalSeconds) {
+      const abs = Math.max(0, Math.round(Math.abs(totalSeconds || 0)));
+      const mm = String(Math.floor(abs / 60)).padStart(2, '0');
+      const ss = String(abs % 60).padStart(2, '0');
+      return `${mm}:${ss}`;
+    }
+
+    function manipulationVerdictClass(verdict) {
+      const text = String(verdict || '');
+      if (text.indexOf('BREAKOUT') >= 0) return 'buy';
+      if (text.indexOf('BREAKDOWN') >= 0) return 'sell';
+      if (text.indexOf('SWEEP') >= 0 || text.indexOf('WHIPSAW') >= 0) return 'sell';
+      return 'wait';
+    }
+
+    function renderManipulationSymbol(row) {
+      const wrap = document.createElement('div');
+      wrap.className = 'radar-row';
+
+      const head = document.createElement('div');
+      head.style.cssText = 'display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;';
+      const name = document.createElement('div');
+      name.style.cssText = 'font-weight:800; font-size:13px; color:#e2e8f0;';
+      name.textContent = row.symbol;
+      const badge = document.createElement('span');
+      badge.className = 'radar-badge ' + manipulationVerdictClass(row.verdict);
+      badge.textContent = row.verdict;
+      head.append(name, badge);
+      wrap.appendChild(head);
+
+      if (row.pre_high !== null && row.pre_high !== undefined) {
+        const liq = (row.liquidity_above_pips !== null && row.liquidity_below_pips !== null)
+          ? ` • Liq: +${row.liquidity_above_pips} / −${row.liquidity_below_pips} pips`
+          : '';
+        wrap.appendChild(pbLine(
+          `Pre-range: ${row.pre_low} – ${row.pre_high}${liq}`,
+          "font-family:'JetBrains Mono'; font-size:10.5px; color:#cbd5e1; margin-top:2px;"
+        ));
+      }
+
+      if (row.phase === 'LIVE' || row.phase === 'WAITING' || row.verdict === 'WAITING FOR FIRST 1m') {
+        if (row.spike_high !== null && row.spike_high !== undefined) {
+          const atrPart = row.spike_atr !== null && row.spike_atr !== undefined ? ` • ATR×${row.spike_atr}` : '';
+          wrap.appendChild(pbLine(
+            `Spike: ${row.spike_low} – ${row.spike_high} (${row.spike_pips} pips${atrPart}) • Retrace ${row.retrace_pct}%`,
+            "font-family:'JetBrains Mono'; font-size:10.5px; color:#cbd5e1; margin-top:4px;"
+          ));
+          const swept = [row.sweep_up ? 'HIGH swept' : null, row.sweep_down ? 'LOW swept' : null].filter(Boolean);
+          const aligned = row.aligned_with_plan === null || row.aligned_with_plan === undefined
+            ? ''
+            : ` • Plan ${row.expected_direction}: ${row.aligned_with_plan ? 'aligned' : 'against'}`;
+          wrap.appendChild(pbLine(
+            `Sweep: ${swept.length ? swept.join(', ') : 'none'}${aligned}`,
+            "font-family:'JetBrains Mono'; font-size:10.5px; color:#94a3b8; margin-top:3px;"
+          ));
+        }
+      }
+
+      if (row.manipulation_score !== null && row.manipulation_score !== undefined) {
+        const scoreClass = 'pb-sweep-' + String(row.manipulation_label || 'low').toLowerCase();
+        wrap.appendChild(pbLine(
+          `Manipulation score: ${row.manipulation_score}/100 (${row.manipulation_label}) • Chase risk: ${row.chase_risk || '—'}`,
+          `font-family:'JetBrains Mono'; font-size:10.5px; margin-top:4px; ${scoreClass}`
+        ));
+      }
+
+      if (row.advice) {
+        wrap.appendChild(pbLine(row.advice, "font-size:10.5px; color:#cbd5e1; margin-top:5px; line-height:1.45;"));
+      }
+      return wrap;
+    }
+
+    function renderManipulationWatch(watch) {
+      const card = document.getElementById('manip-card');
+      if (!card) return;
+      if (!watch || !watch.show) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = 'block';
+
+      const status = document.getElementById('manip-status');
+      if (status) {
+        status.textContent = watch.status;
+        status.className = 'radar-badge ' + (watch.status === 'LIVE' ? 'sell' : 'wait');
+      }
+      const timing = document.getElementById('manip-timing');
+      if (timing) {
+        if (watch.status === 'PRE') timing.textContent = 'Release in ' + formatMmss(watch.seconds_to_event);
+        else timing.textContent = 'Since release ' + formatMmss(watch.seconds_from_event);
+      }
+      const headline = document.getElementById('manip-headline');
+      if (headline) headline.textContent = watch.headline || '';
+
+      const box = document.getElementById('manip-symbols');
+      if (box) {
+        box.replaceChildren();
+        (watch.symbols || []).forEach(row => box.appendChild(renderManipulationSymbol(row)));
+      }
+      const note = document.getElementById('manip-note');
+      if (note) note.textContent = watch.note || '';
+    }
+
     function renderSpikeRadar(radar) {
       const card = document.getElementById('spike-radar-card');
       if (!card) return;
@@ -2214,6 +2424,7 @@ HTML_TEMPLATE = """
 
         renderQuickNav(data);
         renderNewsPlaybook(data.news_playbook);
+        renderManipulationWatch(data.manipulation_watch);
         renderSpikeRadar(data.spike_radar);
 
         // Update Technical vs Fundamental % & Impacted Markets
@@ -2225,7 +2436,7 @@ HTML_TEMPLATE = """
           document.getElementById('tf-tech-bar').style.width = `${tf.technical_pct}%`;
           document.getElementById('tf-fund-label').innerText = `${tf.fundamental_pct}% (${tf.fundamental_bias})`;
           document.getElementById('tf-fund-bar').style.width = `${tf.fundamental_pct}%`;
-          document.getElementById('tf-combined-badge').innerText = `Combined Prediction: ${tf.combined_pct}%`;
+          document.getElementById('tf-combined-badge').innerText = `Model score: ${tf.combined_pct}% (heuristic)`;
           const mktBox = document.getElementById('tf-impacted-markets');
           mktBox.replaceChildren();
           const mktDetail = document.getElementById('tf-market-detail');
@@ -2250,7 +2461,7 @@ HTML_TEMPLATE = """
                 dirColor = goUp ? '#34d399' : '#f87171';
               }
               mktDetail.style.display = 'block';
-              mktDetail.innerHTML = `<strong>📌 ${m} Signal:</strong> <span style="color:${dirColor}; font-weight:800;">${dirText}</span> (${tf.combined_pct}% Confidence) &nbsp;|&nbsp; <strong>⏰ Time:</strong> ${data.event_time || '—'}`;
+              mktDetail.innerHTML = `<strong>📌 ${m} Signal:</strong> <span style="color:${dirColor}; font-weight:800;">${dirText}</span> (model score ${tf.combined_pct}% — heuristic, not win probability) &nbsp;|&nbsp; <strong>⏰ Time:</strong> ${data.event_time || '—'}`;
             });
             mktBox.appendChild(btn);
           });
@@ -2900,7 +3111,7 @@ def api_status():
         sign = 1.0 if "Bullish" in c_tf["fundamental_bias"] else (-1.0 if "Bearish" in c_tf["fundamental_bias"] else 0.0)
         weight = 1.5 if cev.get("impact") == "High" else 0.8
         signed_fund_sum += sign * (c_tf["fundamental_pct"] - 50.0) * weight
-      avg_mag = min(45.0, abs(signed_fund_sum) / max(1.0, len(cluster_events)))
+      avg_mag = min(35.0, abs(signed_fund_sum) / max(1.0, len(cluster_events)))
       fund_pct_val = int(round(50.0 + avg_mag))
       if signed_fund_sum > 3.0:
         fund_bias_val = f"{ev_country_code} Bullish"
@@ -2912,8 +3123,9 @@ def api_status():
         ("Bullish" in tech_bias_val and "Bullish" in fund_bias_val)
         or ("Bearish" in tech_bias_val and "Bearish" in fund_bias_val)
       )
-      combined_pct_val = int(round(min(96.0, (tech_pct_val * 0.5 + fund_pct_val * 0.5) + (6.0 if same_dir else 0.0))))
+      combined_pct_val = int(round(min(85.0, (tech_pct_val * 0.5 + fund_pct_val * 0.5) + (6.0 if same_dir else 0.0))))
       tf_breakdown = {
+        "score_is_heuristic": True,
         "technical_pct": tech_pct_val,
         "technical_bias": tech_bias_val,
         "fundamental_pct": fund_pct_val,
@@ -2974,6 +3186,14 @@ def api_status():
       balance=float(paper.get("balance", DEFAULT_PAPER_BALANCE)),
       settings=parse_settings(request.args),
     )
+    manipulation_watch = compute_manipulation_watch(
+      target_ev,
+      now,
+      candles=g_candles,
+      prices=g_prices,
+      atrs=g_atrs,
+      directions={row["symbol"]: row["direction"] for row in news_playbook["symbols"]},
+    )
     event_pending = False
     if target_ev and target_ev.get("impact") == "High" and not target_ev.get("actual"):
       event_title = target_ev.get("title", "").upper()
@@ -3030,6 +3250,7 @@ def api_status():
         "direction_confirmation": direction_confirmation,
         "spike_radar": spike_radar,
         "news_playbook": news_playbook,
+        "manipulation_watch": manipulation_watch,
         "source_links": [
           {"label": "Yahoo Finance market data", "url": "https://finance.yahoo.com/"},
           {"label": "Forex Factory calendar feed", "url": FF_URL},
