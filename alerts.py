@@ -221,7 +221,13 @@ def build_discord_payload(playbook: dict[str, Any], reasons: list[str]) -> dict[
     primary = playbook.get("primary")
     plan = f"{primary['symbol']} {primary['direction']} ({primary['confidence']}%)" if primary else "WAIT — no qualifying plan"
 
+    gate = playbook.get("trade_gate") or {}
     fields = [
+        {
+            "name": "Trade gate",
+            "value": f"{gate.get('label', '—')} — {gate.get('reason', '')}"[:1024],
+            "inline": False,
+        },
         {"name": "Direction", "value": playbook.get("direction_summary") or "NO CLEAR DIRECTION", "inline": True},
         {"name": "Confidence", "value": f"{playbook.get('confidence', 0)}% ({playbook.get('confidence_label')})", "inline": True},
         {"name": "Spike chance", "value": f"{playbook.get('spike_chance', 0)}% ({playbook.get('spike_label')})", "inline": True},
@@ -240,17 +246,19 @@ def build_discord_payload(playbook: dict[str, Any], reasons: list[str]) -> dict[
             binary = row["binary"]
             break
     if binary:
+        binary_state = "ALLOWED" if binary.get("allowed") else "BLOCKED — " + str(binary.get("blocked_reason") or "rule not met")
         fields.append({
             "name": "Binary 1m",
-            "value": f"entry {binary['entry_at']} → expiry {binary['expiry_at']}",
+            "value": f"entry {binary['entry_at']} → expiry {binary['expiry_at']} • {binary_state}",
             "inline": False,
         })
 
+    gate_prefix = "" if gate.get("allow_trade", True) else "NO TRADE • "
     return {
         "username": DISCORD_USERNAME,
         "embeds": [
             {
-                "title": f"{playbook.get('status', 'PLANNING')} • {event.get('country', 'USD')} {event.get('title', 'Event')}",
+                "title": f"{gate_prefix}{playbook.get('status', 'PLANNING')} • {event.get('country', 'USD')} {event.get('title', 'Event')}",
                 "description": (playbook.get("expectation") or {}).get("detail") or "",
                 "color": _color(playbook),
                 "fields": fields[:25],
@@ -269,7 +277,10 @@ def build_push_payload(playbook: dict[str, Any], reasons: list[str]) -> dict[str
     primary = playbook.get("primary")
     plan = f"{primary['symbol']} {primary['direction']} {primary['confidence']}%" if primary else "WAIT"
 
+    gate = playbook.get("trade_gate") or {}
+    gate_line = f"{'✅' if gate.get('allow_trade') else '⛔'} {gate.get('label', '—')}"
     lines = [
+        gate_line,
         f"{playbook.get('direction_summary')} • conf {playbook.get('confidence')}% • spike {playbook.get('spike_chance')}%",
         f"Plan: {plan}",
     ]
@@ -280,12 +291,14 @@ def build_push_payload(playbook: dict[str, Any], reasons: list[str]) -> dict[str
     for row in playbook.get("symbols", []):
         binary = row.get("binary") or {}
         if binary.get("entry_at"):
-            lines.append(f"Binary {binary['entry_at'][11:16]}Z → {binary['expiry_at'][11:16]}Z")
+            state = "allowed" if binary.get("allowed") else "BLOCKED"
+            lines.append(f"Binary {binary['entry_at'][11:16]}Z → {binary['expiry_at'][11:16]}Z ({state})")
             break
     lines.append(" | ".join(reasons))
 
+    title_prefix = "" if gate.get("allow_trade", True) else "NO TRADE • "
     return {
-        "title": f"{playbook.get('status', 'PLANNING')} • {event.get('country', 'USD')} {event.get('title', 'News')}",
+        "title": f"{title_prefix}{playbook.get('status', 'PLANNING')} • {event.get('country', 'USD')} {event.get('title', 'News')}",
         "body": "\n".join(lines)[:400],
         "tag": f"playbook:{playbook.get('event_id') or event.get('title')}",
         "url": "/",

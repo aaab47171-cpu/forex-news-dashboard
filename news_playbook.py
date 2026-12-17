@@ -27,6 +27,7 @@ DEFAULT_SETTINGS = {
     "min_confidence": 60,
     "binary_expiry_seconds": 60,
     "binary_lead_seconds": 30,
+    "safe_mode": True,
 }
 
 KEY_RELEASES = ("CPI", "PPI", "NON-FARM", "NONFARM", "PAYROLL", "FOMC", "RATE DECISION")
@@ -78,6 +79,10 @@ def parse_settings(args: Any = None) -> dict[str, Any]:
         expiry = settings["binary_expiry_seconds"]
     settings["binary_expiry_seconds"] = min(300, max(60, expiry))
 
+    if "safe" in args:
+        raw_safe = str(args.get("safe", "1")).strip().lower()
+        settings["safe_mode"] = raw_safe not in {"0", "false", "off", "no"}
+
     return settings
 
 
@@ -86,21 +91,43 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def usd_expectation(event: dict[str, Any]) -> dict[str, Any]:
-    """Forecast-vs-previous expectation expressed as a USD bias."""
+    """Expectation expressed as a USD bias.
+
+    Before a release only forecast-vs-previous is known: that is a weak,
+    speculative guess because markets react to *actual minus forecast*. Once an
+    actual number is present, the bias is computed from actual-vs-forecast.
+    """
     country = str(event.get("country", "USD")).upper()
     title = str(event.get("title", ""))
     fc = _number(event.get("forecast"))
     prv = _number(event.get("previous"))
-    if fc is None or prv is None:
+    act = _number(event.get("actual"))
+    inverted = any(key in title.upper() for key in INVERTED_TITLES)
+
+    actual_available = act is not None and fc is not None
+    if actual_available:
+        basis = "actual_vs_forecast"
+        diff = act - fc
+        relative = abs(act - fc) / max(abs(fc), 0.1) * 100.0
+        reference = f"Actual {event.get('actual')} vs forecast {event.get('forecast')}"
+    elif fc is not None and prv is not None:
+        basis = "forecast_vs_previous"
+        diff = fc - prv
+        relative = abs(fc - prv) / max(abs(prv), 0.1) * 100.0
+        reference = f"Forecast {event.get('forecast')} vs previous {event.get('previous')}"
+    else:
         return {
             "bias": "unavailable",
             "currency": country,
+            "currency_bias": "neutral",
             "strength": 0.0,
-            "detail": "Forecast and previous are required to plan a direction.",
+            "basis": "unavailable",
+            "actual_available": act is not None,
+            "speculative": False,
+            "detail": "Forecast and previous (or actual and forecast) are required to plan a direction.",
         }
 
-    diff = fc - prv
-    if any(key in title.upper() for key in INVERTED_TITLES):
+    if inverted:
         diff = -diff
     if diff > 0:
         currency_bias = "bullish"
@@ -116,24 +143,28 @@ def usd_expectation(event: dict[str, Any]) -> dict[str, Any]:
     else:
         usd_bias = "bearish" if currency_bias == "bullish" else "bullish"
 
-    relative = abs(fc - prv) / max(abs(prv), 0.1) * 100.0
     if country == "USD":
-        detail = (
-            f"USD forecast {event.get('forecast')} vs previous {event.get('previous')} "
-            f"→ USD {usd_bias}."
-        )
+        detail = f"USD {reference} → USD {usd_bias}."
     else:
         detail = (
-            f"{country} forecast {event.get('forecast')} vs previous {event.get('previous')} "
-            f"→ {country} {currency_bias}, USD {usd_bias}."
+            f"{country} {reference} → {country} {currency_bias}, USD {usd_bias}."
+        )
+    if basis == "forecast_vs_previous":
+        detail += (
+            " Forecast-only (actual not released yet): speculative bias, "
+            "because price reacts to actual vs forecast."
         )
     return {
         "bias": usd_bias,
         "currency": country,
         "currency_bias": currency_bias,
         "strength": round(min(100.0, relative), 1),
+        "basis": basis,
+        "actual_available": actual_available,
+        "speculative": basis == "forecast_vs_previous",
         "forecast": event.get("forecast"),
         "previous": event.get("previous"),
+        "actual": event.get("actual", ""),
         "detail": detail,
     }
 
@@ -171,6 +202,9 @@ def confidence_score(
         score += 5.0
     elif vix is not None and vix > 30.0:
         score -= 6.0
+    if not expectation.get("actual_available") and expectation.get("speculative"):
+        # Forecast-only direction is a pre-release guess, not a confirmed edge.
+        score = min(score - 10.0, 55.0)
     return int(round(max(5.0, min(85.0, score))))
 
 
@@ -354,19 +388,42 @@ def _levels(
     }
 
 
-def _entry_windows(event_dt: datetime, settings: dict[str, Any], confidence: int) -> list[dict[str, Any]]:
+def _entry_windows(
+    event_dt: datetime,
+    settings: dict[str, Any],
+    confidence: int,
+    *,
+    speculative: bool = False,
+    now: datetime | None = None,
+    released: bool = False,
+) -> list[dict[str, Any]]:
+    safe_block = bool(settings.get("safe_mode", True)) and speculative
+    now = now.astimezone(timezone.utc) if now else None
     windows = []
     for lead in (15, 10, 5):
         if lead > settings["max_lead_minutes"]:
             continue
         required = settings["min_confidence"] + (10 if lead >= 10 else 0)
+        window_dt = event_dt - timedelta(minutes=lead)
+        window_passed = now is not None and now >= window_dt
+        allowed = confidence >= required and not safe_block and not released and not window_passed
+        blocked_reason = ""
+        if released:
+            blocked_reason = "event already released — pre-position window passed"
+        elif window_passed:
+            blocked_reason = "window time already passed"
+        elif safe_block:
+            blocked_reason = "safe mode: forecast-only — wait for actual release"
+        elif confidence < required:
+            blocked_reason = f"needs confidence ≥{required}%"
         windows.append(
             {
                 "lead_minutes": lead,
-                "at": _iso(event_dt - timedelta(minutes=lead)),
+                "at": _iso(window_dt),
                 "action": "PRE-POSITION" if lead > 5 else "FINAL ENTRY",
-                "allowed": confidence >= required,
+                "allowed": allowed,
                 "required_confidence": required,
+                "blocked_reason": blocked_reason,
             }
         )
     return windows
@@ -378,15 +435,29 @@ def _binary_plan(
     direction: str,
     confidence: int,
     sweep_level: str = "UNKNOWN",
+    *,
+    speculative: bool = False,
+    now: datetime | None = None,
+    released: bool = False,
 ) -> dict[str, Any]:
     entry_at = event_dt - timedelta(seconds=settings["binary_lead_seconds"])
     expiry_at = entry_at + timedelta(seconds=settings["binary_expiry_seconds"])
     required = settings["min_confidence"] + 10
+    now = now.astimezone(timezone.utc) if now else None
+    entry_passed = released or (now is not None and now >= entry_at)
     blocked_reason = ""
     if direction not in {"BUY", "SELL"}:
         blocked_reason = "no clear direction"
+    elif entry_passed:
+        blocked_reason = (
+            "event already released — entry window passed"
+            if released
+            else "entry window passed (T-30s entry time already passed)"
+        )
     elif sweep_level == "HIGH":
         blocked_reason = "sweep risk HIGH — first move may be a stop-run"
+    elif settings.get("safe_mode", True) and speculative:
+        blocked_reason = "safe mode: forecast-only — actual not released; 1m binary is a guess"
     elif confidence < required:
         blocked_reason = f"needs confidence ≥{required}%"
     allowed = not blocked_reason
@@ -408,14 +479,15 @@ def _binary_plan(
 
 def _timeline(event_dt: datetime, settings: dict[str, Any]) -> list[dict[str, Any]]:
     return [
-        {"offset_seconds": -15 * 60, "at": _iso(event_dt - timedelta(minutes=15)), "label": "T-15m", "action": "Optional pre-position if confidence is high."},
+        {"offset_seconds": -15 * 60, "at": _iso(event_dt - timedelta(minutes=15)), "label": "T-15m", "action": "Optional pre-position only if gate allows; otherwise prepare only."},
         {"offset_seconds": -10 * 60, "at": _iso(event_dt - timedelta(minutes=10)), "label": "T-10m", "action": "Radar live; confirm biggest mover."},
         {"offset_seconds": -5 * 60, "at": _iso(event_dt - timedelta(minutes=5)), "label": "T-5m", "action": "Final direction check; spread check."},
-        {"offset_seconds": -settings["binary_lead_seconds"], "at": _iso(event_dt - timedelta(seconds=settings["binary_lead_seconds"])), "label": f"T-{settings['binary_lead_seconds']}s", "action": "Binary 1-minute entry window."},
-        {"offset_seconds": -10, "at": _iso(event_dt - timedelta(seconds=10)), "label": "T-10s", "action": "Forex last entry; no chasing after this."},
+        {"offset_seconds": -settings["binary_lead_seconds"], "at": _iso(event_dt - timedelta(seconds=settings["binary_lead_seconds"])), "label": f"T-{settings['binary_lead_seconds']}s", "action": "Binary 1-min window — skip when the gate says forecast-only (no actual yet)."},
+        {"offset_seconds": -10, "at": _iso(event_dt - timedelta(seconds=10)), "label": "T-10s", "action": "Forex last entry only if gate allows; no chasing after this."},
         {"offset_seconds": 0, "at": _iso(event_dt), "label": "T+0", "action": "Release. Do not add during the first 30 seconds."},
         {"offset_seconds": 15, "at": _iso(event_dt + timedelta(seconds=15)), "label": "T+15s", "action": "Scalp exit window; close if the spike stalls."},
         {"offset_seconds": 30, "at": _iso(event_dt + timedelta(seconds=30)), "label": "T+30s", "action": "Retest check; reversal rule applies."},
+        {"offset_seconds": 60, "at": _iso(event_dt + timedelta(seconds=60)), "label": "T+60s", "action": "Confirmation: wait for a 1m close outside the pre-news range that is not a sweep/fakeout."},
         {"offset_seconds": settings["binary_expiry_seconds"], "at": _iso(event_dt + timedelta(seconds=settings["binary_expiry_seconds"])), "label": "Binary expiry", "action": "Binary settles."},
         {"offset_seconds": 15 * 60, "at": _iso(event_dt + timedelta(minutes=15)), "label": "T+15m", "action": "Forex time stop if neither SL nor TP hit."},
     ]
@@ -429,8 +501,13 @@ def playbook_status(event: dict[str, Any] | None, now: datetime) -> dict[str, An
     event_dt = event_dt.astimezone(timezone.utc)
     seconds = (event_dt - now).total_seconds()
     has_actual = bool(str(event.get("actual", "")).strip())
-    if has_actual or seconds <= -10:
-        status = "CLOSED"
+    if has_actual and seconds >= -900:
+        status = "POST-RELEASE"
+    elif seconds <= -10:
+        if seconds >= -900:
+            status = "AWAITING ACTUAL"
+        else:
+            status = "CLOSED"
     elif seconds <= 600:
         status = "LIVE"
     elif seconds <= 1800:
@@ -460,6 +537,7 @@ def compute_news_playbook(
     settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     settings = {**DEFAULT_SETTINGS, **(settings or {})}
+    safe_mode = bool(settings.get("safe_mode", True))
     technicals = technicals or {}
     daily_chg = daily_chg or {}
     dxy_trends = dxy_trends or {}
@@ -467,6 +545,7 @@ def compute_news_playbook(
 
     status = playbook_status(event, now)
     expectation = usd_expectation(event)
+    speculative = bool(expectation.get("speculative"))
 
     dxy_1h = str((dxy_trends.get("1h") or {}).get("trend", "unavailable"))
     dxy_4h = str((dxy_trends.get("4h") or {}).get("trend", "unavailable"))
@@ -477,6 +556,8 @@ def compute_news_playbook(
     )
 
     event_dt = event.get("_dt_utc") if isinstance(event.get("_dt_utc"), datetime) else None
+    now_utc = now.astimezone(timezone.utc)
+    released = event_dt is not None and now_utc >= event_dt
     symbols = []
     confidences = []
     chances = []
@@ -516,6 +597,10 @@ def compute_news_playbook(
             reasons.append("Forecast equals previous; no directional edge.")
         else:
             reasons.append(expectation["detail"])
+        if speculative:
+            reasons.append(
+                "Forecast-only (actual not released): confidence capped at 55% and new entries are blocked in safe mode."
+            )
         if direction != "WAIT" and technical_bias.upper().find(direction) >= 0:
             reasons.append("15m technical bias agrees.")
         if dxy_aligned:
@@ -537,10 +622,26 @@ def compute_news_playbook(
         reasons.extend(manip["flags"])
         confidences.append(confidence)
 
+        action = "WAIT"
+        if direction in {"BUY", "SELL"}:
+            if safe_mode and speculative:
+                action = "NO_TRADE"
+            elif released:
+                action = "WAIT_CONFIRMATION"
+            elif confidence < settings["min_confidence"]:
+                action = "WAIT"
+            elif sweep["level"] == "HIGH" or manip["label"] == "HIGH":
+                action = "NO_TRADE"
+            else:
+                action = "CONDITIONAL"
+
         row: dict[str, Any] = {
             "symbol": symbol,
             "price": round(price, 2 if symbol in ("GOLD", "USDJPY") else 4) if price else None,
             "direction": direction,
+            "action": action,
+            "speculative": speculative,
+            "data_basis": expectation.get("basis"),
             "confidence": confidence,
             "confidence_label": _label(confidence),
             "spike_chance": chance,
@@ -576,15 +677,91 @@ def compute_news_playbook(
             reasons.append("ATR is unavailable; price levels are withheld.")
 
         if event_dt is not None:
-            row["entry_windows"] = _entry_windows(event_dt, settings, confidence)
-            row["binary"] = _binary_plan(event_dt, settings, direction, confidence, sweep.get("level", "UNKNOWN"))
+            row["entry_windows"] = _entry_windows(
+                event_dt,
+                settings,
+                confidence,
+                speculative=speculative,
+                now=now_utc,
+                released=released,
+            )
+            row["binary"] = _binary_plan(
+                event_dt,
+                settings,
+                direction,
+                confidence,
+                sweep.get("level", "UNKNOWN"),
+                speculative=speculative,
+                now=now_utc,
+                released=released,
+            )
 
         symbols.append(row)
 
     primary = max(symbols, key=lambda row: row["confidence"]) if symbols else None
     overall_confidence = int(round(sum(confidences) / len(confidences))) if confidences else 0
     overall_chance = int(round(sum(chances) / len(chances))) if chances else 0
-    actionable = primary is not None and primary["direction"] in {"BUY", "SELL"} and primary["confidence"] >= settings["min_confidence"]
+    actionable = (
+        primary is not None
+        and primary["direction"] in {"BUY", "SELL"}
+        and primary["confidence"] >= settings["min_confidence"]
+        and primary.get("action") == "CONDITIONAL"
+        and not (safe_mode and speculative)
+    )
+
+    if expectation.get("bias") == "unavailable":
+        trade_gate = {
+            "allow_trade": False,
+            "label": "NO TRADE",
+            "reason": "No forecast/actual data to estimate a direction.",
+        }
+    elif safe_mode and speculative:
+        trade_gate = {
+            "allow_trade": False,
+            "label": "NO TRADE — FORECAST ONLY",
+            "reason": (
+                "Actual number is not released yet. Forecast-only direction is speculative; "
+                "wait for actual vs forecast and a 1m close outside the pre-news range. "
+                "Binary and pre-release entries are disabled in safe mode."
+            ),
+        }
+    elif released and expectation.get("actual_available"):
+        trade_gate = {
+            "allow_trade": False,
+            "label": "POST-RELEASE — CONFIRM ONLY",
+            "reason": (
+                "Actual vs forecast direction is known. Wait for the first 1m close outside the "
+                "pre-news range with no sweep/fakeout before considering an entry. "
+                "The T-30s binary entry time has already passed."
+            ),
+        }
+    elif released:
+        trade_gate = {
+            "allow_trade": False,
+            "label": "POST-RELEASE — AWAITING ACTUAL",
+            "reason": (
+                "The release time has passed but the actual number is not synced yet. "
+                "Do not trade a forecast-only guess; wait for actual vs forecast and confirmation."
+            ),
+        }
+    elif primary is None:
+        trade_gate = {
+            "allow_trade": False,
+            "label": "WAIT — NO QUALIFYING SETUP",
+            "reason": "Confidence, sweep-risk or direction rules are not met.",
+        }
+    elif primary.get("action") == "NO_TRADE":
+        trade_gate = {
+            "allow_trade": False,
+            "label": "NO TRADE — HIGH RISK",
+            "reason": "Sweep/manipulation risk is HIGH on the primary instrument.",
+        }
+    else:
+        trade_gate = {
+            "allow_trade": True,
+            "label": "CONDITIONAL PLAN",
+            "reason": "Actual-based plan; enter only if spread is normal and price confirms (no sweep/fakeout).",
+        }
 
     return {
         **status,
@@ -605,6 +782,7 @@ def compute_news_playbook(
         "confidence_label": _label(overall_confidence),
         "spike_chance": overall_chance,
         "spike_label": _label(overall_chance),
+        "trade_gate": trade_gate,
         "primary": None if not actionable else {
             "symbol": primary["symbol"],
             "direction": primary["direction"],
@@ -615,12 +793,16 @@ def compute_news_playbook(
         "checklist": [
             "Quote age under 60s and spread normal before entry.",
             "One position only; never average into the spike.",
-            "Skip the trade if the first 1m candle closes back inside the pre-spike range.",
-            "Binary: skip if the platform blocks pre-news entries or cuts payout.",
+            "Forecast-only direction is speculative — wait for actual vs forecast before trusting it.",
+            "Skip the trade if the first 1m candle closes back inside the pre-news range (sweep/fakeout).",
+            "Binary: skip when blocked; never guess a 1m expiry without actual data.",
             "After T+15s manage the open trade only; do not open a second one.",
         ],
         "note": (
             "Confidence and spike chance are transparent heuristics, not calibrated probabilities. "
+            "Safe mode treats forecast-vs-previous as speculative and blocks forecast-only entries. "
+            "Before release only a forecast is known; markets react to actual vs forecast. "
+            "After release, wait for the first 1m close outside the pre-news range (no sweep) before entry. "
             "Planning view only; no order is sent."
         ),
     }

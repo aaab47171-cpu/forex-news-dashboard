@@ -41,21 +41,26 @@ class PlaybookSettingsTests(unittest.TestCase):
         self.assertEqual(defaults["max_lead_minutes"], 15)
         self.assertEqual(defaults["min_confidence"], 60)
         self.assertEqual(defaults["binary_expiry_seconds"], 60)
+        self.assertTrue(defaults["safe_mode"])
 
         clamped = parse_settings({
             "risk_mode": "unknown",
             "lead": "1",
             "min_confidence": "10",
             "expiry": "9999",
+            "safe": "0",
         })
         self.assertEqual(clamped["risk_mode"], "balanced")
         self.assertEqual(clamped["max_lead_minutes"], 5)
         self.assertEqual(clamped["min_confidence"], 30)
         self.assertEqual(clamped["binary_expiry_seconds"], 300)
+        self.assertFalse(clamped["safe_mode"])
 
-        high = parse_settings({"lead": "30", "min_confidence": "99"})
+        high = parse_settings({"lead": "30", "min_confidence": "99", "safe": "false"})
         self.assertEqual(high["max_lead_minutes"], 15)
         self.assertEqual(high["min_confidence"], 90)
+        self.assertFalse(high["safe_mode"])
+        self.assertTrue(parse_settings({"safe": "1"})["safe_mode"])
 
     def test_risk_mode_is_selected(self):
         self.assertEqual(parse_settings({"risk_mode": "aggressive"})["risk_mode"], "aggressive")
@@ -79,6 +84,28 @@ class PlaybookExpectationTests(unittest.TestCase):
         missing = usd_expectation(make_event(forecast=""))
         self.assertEqual(missing["bias"], "unavailable")
 
+    def test_actual_vs_forecast_drives_direction_after_release(self):
+        # PPI-style example: forecast was bearish, actual core came hotter.
+        hot = usd_expectation(make_event(forecast="0.2%", previous="0.3%", actual="0.4%"))
+        self.assertEqual(hot["basis"], "actual_vs_forecast")
+        self.assertFalse(hot["speculative"])
+        self.assertTrue(hot["actual_available"])
+        self.assertEqual(hot["bias"], "bullish")
+        self.assertIn("Actual 0.4% vs forecast 0.2%", hot["detail"])
+
+        cool = usd_expectation(make_event(forecast="0.2%", previous="0.3%", actual="0.1%"))
+        self.assertEqual(cool["bias"], "bearish")
+
+        inverted = usd_expectation(
+            make_event(title="Unemployment Rate", forecast="4.9%", previous="4.9%", actual="5.2%")
+        )
+        self.assertEqual(inverted["bias"], "bearish")
+
+        pre = usd_expectation(make_event())
+        self.assertEqual(pre["basis"], "forecast_vs_previous")
+        self.assertTrue(pre["speculative"])
+        self.assertIn("Forecast-only", pre["detail"])
+
     def test_instrument_direction_mapping(self):
         self.assertEqual(instrument_direction("bullish", "GOLD"), "SELL")
         self.assertEqual(instrument_direction("bullish", "EURUSD"), "SELL")
@@ -98,14 +125,32 @@ class PlaybookScoringTests(unittest.TestCase):
             confidence_score(expectation=weak, **base),
         )
 
+        confirmed = usd_expectation(make_event(forecast="0.4%", previous="0.3%", actual="0.6%"))
         aligned = confidence_score(
-            expectation=strong, symbol="GOLD", direction="BUY",
+            expectation=confirmed, symbol="GOLD", direction="BUY",
             technical_bias="BUY ▲ (BULLISH)", daily_chg=1.0, dxy_aligned=True, vix=18.0,
         )
-        unaligned = confidence_score(expectation=strong, **base)
+        unaligned = confidence_score(expectation=confirmed, **base)
         self.assertGreater(aligned, unaligned)
         self.assertLessEqual(aligned, 90)
-        self.assertEqual(confidence_score(expectation=strong, symbol="GOLD", direction="WAIT", technical_bias="NEUTRAL", daily_chg=0.0, dxy_aligned=False, vix=None), 0)
+        self.assertEqual(confidence_score(expectation=confirmed, symbol="GOLD", direction="WAIT", technical_bias="NEUTRAL", daily_chg=0.0, dxy_aligned=False, vix=None), 0)
+
+    def test_forecast_only_confidence_is_capped_at_55(self):
+        pre = usd_expectation(make_event())
+        score = confidence_score(
+            expectation=pre, symbol="GOLD", direction="BUY",
+            technical_bias="BUY ▲ (BULLISH)", daily_chg=1.0, dxy_aligned=True, vix=18.0,
+        )
+        self.assertLessEqual(score, 55)
+        self.assertTrue(pre["speculative"])
+
+        confirmed = usd_expectation(make_event(forecast="0.4%", previous="0.3%", actual="0.6%"))
+        confirmed_score = confidence_score(
+            expectation=confirmed, symbol="GOLD", direction="BUY",
+            technical_bias="BUY ▲ (BULLISH)", daily_chg=1.0, dxy_aligned=True, vix=18.0,
+        )
+        self.assertGreater(confirmed_score, score)
+        self.assertGreater(confirmed_score, 55)
 
     def test_spike_chance_rewards_key_releases_and_volatility(self):
         expectation = usd_expectation(make_event())
@@ -151,8 +196,15 @@ class PlaybookStatusTests(unittest.TestCase):
         self.assertEqual(playbook_status(event, EVENT_TIME - timedelta(minutes=20))["status"], "ARMED")
         self.assertEqual(playbook_status(event, EVENT_TIME - timedelta(minutes=5))["status"], "LIVE")
         self.assertEqual(playbook_status(event, EVENT_TIME + timedelta(seconds=5))["status"], "LIVE")
-        self.assertEqual(playbook_status(event, EVENT_TIME + timedelta(seconds=20))["status"], "CLOSED")
-        self.assertEqual(playbook_status(make_event(actual="0.5%"), EVENT_TIME - timedelta(minutes=5))["status"], "CLOSED")
+        after = playbook_status(event, EVENT_TIME + timedelta(seconds=20))
+        self.assertEqual(after["status"], "AWAITING ACTUAL")
+        self.assertTrue(after["show"])
+        self.assertEqual(playbook_status(event, EVENT_TIME + timedelta(minutes=16))["status"], "CLOSED")
+        actual_event = make_event(actual="0.5%")
+        post = playbook_status(actual_event, EVENT_TIME + timedelta(seconds=30))
+        self.assertEqual(post["status"], "POST-RELEASE")
+        self.assertTrue(post["show"])
+        self.assertEqual(playbook_status(actual_event, EVENT_TIME + timedelta(minutes=16))["status"], "CLOSED")
         self.assertFalse(playbook_status(None, EVENT_TIME)["show"])
 
 
@@ -194,10 +246,72 @@ class PlaybookEngineTests(unittest.TestCase):
         self.assertEqual(book["status"], "PLANNING")
         self.assertTrue(book["show"])
         self.assertEqual(book["direction_summary"], "USD BULLISH")
-        self.assertIsNotNone(book["primary"])
+        self.assertIsNone(book["primary"])
+        self.assertFalse(book["trade_gate"]["allow_trade"])
+        self.assertIn("NO TRADE", book["trade_gate"]["label"])
         self.assertEqual(len(book["symbols"]), 4)
-        self.assertEqual(len(book["timeline"]), 10)
-        self.assertEqual(len(book["checklist"]), 5)
+        self.assertGreaterEqual(len(book["timeline"]), 10)
+        self.assertGreaterEqual(len(book["checklist"]), 5)
+
+    def test_safe_mode_blocks_forecast_only_entries_and_binary(self):
+        book = self.run_book()
+        self.assertTrue(book["settings"]["safe_mode"])
+        self.assertTrue(book["expectation"]["speculative"])
+        for row in book["symbols"]:
+            self.assertLessEqual(row["confidence"], 55)
+            self.assertEqual(row["action"], "NO_TRADE")
+            self.assertTrue(row["speculative"])
+            self.assertFalse(row["binary"]["allowed"])
+            self.assertIn("forecast-only", row["binary"]["blocked_reason"])
+            self.assertTrue(row["entry_windows"])
+            self.assertTrue(all(not w["allowed"] for w in row["entry_windows"]))
+            self.assertTrue(all("safe mode" in w["blocked_reason"] for w in row["entry_windows"]))
+
+    def test_safe_mode_can_be_disabled_for_speculative_planning(self):
+        book = self.run_book(settings={"safe_mode": False, "min_confidence": 30})
+        self.assertTrue(book["trade_gate"]["allow_trade"])
+        row = self.rows(book)["GOLD"]
+        self.assertTrue(row["speculative"])
+        self.assertEqual(row["action"], "CONDITIONAL")
+        self.assertTrue(row["binary"]["allowed"])
+        self.assertIsNotNone(book["primary"])
+
+    def test_actual_release_uses_actual_vs_forecast_not_forecast_vs_previous(self):
+        event = make_event(forecast="0.2%", previous="0.3%", actual="0.4%")
+        book = self.run_book(event=event)
+        self.assertEqual(book["expectation"]["basis"], "actual_vs_forecast")
+        self.assertFalse(book["expectation"]["speculative"])
+        self.assertEqual(book["direction_summary"], "USD BULLISH")
+        rows = self.rows(book)
+        self.assertEqual(rows["GOLD"]["direction"], "SELL")
+        self.assertEqual(rows["EURUSD"]["direction"], "SELL")
+        self.assertEqual(rows["USDJPY"]["direction"], "BUY")
+        self.assertTrue(book["trade_gate"]["allow_trade"])
+
+    def test_post_release_uses_actual_but_requires_confirmation_and_blocks_expired_binary(self):
+        event = make_event(forecast="0.2%", previous="0.3%", actual="0.4%")
+        book = self.run_book(event=event, now=EVENT_TIME + timedelta(seconds=30))
+        self.assertEqual(book["status"], "POST-RELEASE")
+        self.assertEqual(book["direction_summary"], "USD BULLISH")
+        self.assertFalse(book["trade_gate"]["allow_trade"])
+        self.assertIn("CONFIRM ONLY", book["trade_gate"]["label"])
+        self.assertIsNone(book["primary"])
+        for row in book["symbols"]:
+            self.assertEqual(row["action"], "WAIT_CONFIRMATION")
+            self.assertFalse(row["binary"]["allowed"])
+            self.assertIn("entry window passed", row["binary"]["blocked_reason"])
+            self.assertTrue(all(not w["allowed"] for w in row["entry_windows"]))
+
+    def test_binary_is_blocked_once_t_minus_30s_entry_has_passed(self):
+        event = make_event(forecast="0.4%", previous="0.3%", actual="0.6%")
+        book = self.run_book(
+            event=event,
+            now=EVENT_TIME - timedelta(seconds=20),
+            settings={"safe_mode": False},
+        )
+        row = self.rows(book)["GOLD"]
+        self.assertFalse(row["binary"]["allowed"])
+        self.assertIn("entry window passed", row["binary"]["blocked_reason"])
 
     def test_usd_bullish_plan_maps_each_instrument(self):
         rows = self.rows(self.run_book())
@@ -270,12 +384,13 @@ class PlaybookEngineTests(unittest.TestCase):
         self.assertEqual(manipulation_risk(sweep={"level": "LOW"}, direction="WAIT", technicals={})["penalty"], 0)
 
     def test_high_sweep_blocks_binary_and_lowers_confidence(self):
-        far = self.rows(self.run_book())["GOLD"]
+        event = make_event(forecast="0.4%", previous="0.3%", actual="0.6%")
+        far = self.rows(self.run_book(event=event))["GOLD"]
         near_technicals = {
             **self.technicals,
             "GOLD": {**self.technicals["GOLD"], "support": 3698.0},
         }
-        near = self.rows(self.run_book(technicals=near_technicals))["GOLD"]
+        near = self.rows(self.run_book(event=event, technicals=near_technicals))["GOLD"]
         self.assertEqual(near["sweep_risk"]["level"], "HIGH")
         self.assertEqual(near["manipulation_risk"]["label"], "HIGH")
         self.assertEqual(near["confidence"], far["confidence"] - 10)
@@ -284,7 +399,7 @@ class PlaybookEngineTests(unittest.TestCase):
         self.assertIn("sweep", near["binary"]["blocked_reason"])
 
     def test_binary_requires_ten_points_above_min_confidence(self):
-        row = self.rows(self.run_book(settings={"min_confidence": 75}))["GOLD"]
+        row = self.rows(self.run_book(settings={"min_confidence": 75, "safe_mode": False}))["GOLD"]
         self.assertFalse(row["binary"]["allowed"])
         self.assertEqual(row["binary"]["required_confidence"], 85)
         self.assertIn("confidence", row["binary"]["blocked_reason"])

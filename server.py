@@ -7,7 +7,7 @@
 ╚══════════════════════════════════════════════════════════════════════════════╝
 """
 
-import os, sys, time, json, math, threading, hmac
+import os, sys, time, json, math, threading, hmac, re
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -76,6 +76,8 @@ DEFAULT_PAPER_BALANCE = 10_000.0
 PAPER_SYMBOLS = {"EURUSD", "USDJPY", "GOLD", "USDCAD"}
 
 FF_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+TV_CALENDAR_URL = "https://economic-calendar.tradingview.com/events"
+TV_COUNTRY_TO_FF = {"US": "USD", "CA": "CAD", "EU": "EUR", "GB": "GBP", "JP": "JPY", "AU": "AUD"}
 UK_TZ = ZoneInfo("Europe/London")
 BST_TZ = ZoneInfo("Asia/Dhaka")
 
@@ -127,6 +129,7 @@ g_market_updated_at = None
 g_technicals = {name: {"rsi_14": None, "ema_20": None, "ema_50": None, "support": None, "resistance": None, "tech_bias": "NEUTRAL", "summary": "Syncing 15m technicals..."} for name in PAIRS}
 g_live_news = {"headlines": [], "feed_status": {}, "overall_sentiment": "SYNCING...", "updated_at": None}
 g_cache_lock = threading.Lock()
+g_calendar_file_lock = threading.Lock()
 g_paper_lock = threading.RLock()
 g_log_lock = threading.Lock()
 g_logged_event_ids = set()
@@ -332,6 +335,157 @@ def _pick_target_event(events, now):
         return max(released, key=lambda ev: ev["_dt_utc"])
     return None
 
+def _canonical_event_title(title):
+    """Normalize Forex Factory and TradingView titles to one comparison key."""
+    raw = str(title or "").lower()
+    raw = raw.replace("m/m", "mom").replace("y/y", "yoy").replace("q/q", "qoq")
+    raw = raw.replace("3m/y", "3moy")
+    raw = raw.replace("french", "france").replace("german", "germany")
+    key = re.sub(r"[^a-z0-9]+", "", raw)
+    if not key:
+        return ""
+    if "retail" in key and "sales" in key:
+        if "core" in key or "exautos" in key:
+            if "yoy" in key:
+                return "coreretailsalesyoy"
+            if "mom" in key:
+                return "coreretailsalesmom"
+    if "cpi" in key or "inflationrate" in key:
+        period = "yoy" if "yoy" in key else ("mom" if "mom" in key else "")
+        ignored = ("nsa", "seasonally", "cleveland", "real", "cpiw")
+        if period and not any(word in key for word in ignored):
+            return ("cpicore" if "core" in key else "cpi") + period
+    if "averageearnings" in key:
+        if "excluding" in key or "excl" in key:
+            return "avgearningsexbonus"
+        if "3m" in key:
+            return "avgearnings3m"
+    if "mainrefinancingrate" in key or "ecbinterestratedecision" in key:
+        return "ecbmainrate"
+    if key == "interestrate" or any(
+        token in key
+        for token in (
+            "officialbankrate", "federalfundsrate", "overnightrate",
+            "cashrate", "bojpolic", "policyrate",
+        )
+    ):
+        return "policyrate"
+    if "phillyfedmanufacturingindex" in key or "philadelphiafedmanufacturingindex" in key:
+        return "phillyfedmfg"
+    if "nonfarm" in key and ("employmentchange" in key or "payrolls" in key):
+        return "nonfarmpayrolls"
+    if "initialjoblessclaims" in key or "unemploymentclaims" in key:
+        return "joblessclaims"
+    if "pmi" in key:
+        key = key.replace("spglobal", "").replace("flash", "")
+        key = key.replace("prelim", "").replace("prel", "").replace("final", "")
+    return key
+
+
+def _tv_actual_text(tv_event, ff_event=None):
+    """Format a TradingView actual value using the FF event's units/scale."""
+    actual = tv_event.get("actual")
+    if actual is None or actual == "":
+        return ""
+    if isinstance(actual, str):
+        text = actual.strip()
+        if text.endswith("%"):
+            return text
+        try:
+            num = float(text.replace(",", ""))
+        except ValueError:
+            return text
+    else:
+        try:
+            num = float(actual)
+        except (TypeError, ValueError):
+            return ""
+    if not math.isfinite(num):
+        return ""
+    unit = str(tv_event.get("unit") or "").strip()
+    if unit == "%":
+        return f"{num:g}%"
+    if unit in {"K", "M", "B"}:
+        return f"{num:g}{unit}"
+    suffix = ""
+    ref = " ".join(str((ff_event or {}).get(k, "")) for k in ("forecast", "previous")).upper()
+    if re.search(r"[KMB]\b", ref):
+        ff_ref = _number((ff_event or {}).get("forecast") or (ff_event or {}).get("previous") or "")
+        tv_ref = tv_event.get("forecast") or tv_event.get("previous")
+        try:
+            tv_ref_num = float(tv_ref) if tv_ref not in (None, "") else None
+        except (TypeError, ValueError):
+            tv_ref_num = None
+        if ff_ref is not None and tv_ref_num:
+            ratio = abs(ff_ref / tv_ref_num)
+            if 100 <= ratio <= 1e4:
+                suffix = "K"
+            elif 1e5 <= ratio <= 1e7:
+                suffix = "M"
+            elif 1e8 <= ratio <= 1e10:
+                suffix = "B"
+    return f"{num:g}{suffix}"
+
+
+def sync_tradingview_actuals(events, now=None):
+    """Fill missing FF 'actual' values from TradingView's public calendar API."""
+    now = now or datetime.now(timezone.utc)
+    start = (now - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    end = (now + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    try:
+        response = requests.get(
+            TV_CALENDAR_URL,
+            params={"from": start, "to": end, "countries": "US,CA,EU,GB,JP,AU"},
+            timeout=12,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                "Origin": "https://www.tradingview.com",
+                "Referer": "https://www.tradingview.com/",
+            },
+        )
+        if response.status_code != 200:
+            return 0
+        payload = response.json()
+    except Exception:
+        return 0
+    rows = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return 0
+    index = {}
+    for tv in rows:
+        if not isinstance(tv, dict) or tv.get("actual") in (None, ""):
+            continue
+        country = TV_COUNTRY_TO_FF.get(str(tv.get("country", "")).upper())
+        if not country:
+            continue
+        try:
+            dt = datetime.fromisoformat(str(tv.get("date", "")).replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        canon = _canonical_event_title(tv.get("title"))
+        if not canon:
+            continue
+        index[(country, dt.strftime("%Y-%m-%dT%H:%M"), canon)] = tv
+    updated = 0
+    for event in events:
+        if str(event.get("actual", "")).strip():
+            continue
+        dt = _event_datetime(event)
+        canon = _canonical_event_title(event.get("title"))
+        if dt is None or not canon:
+            continue
+        key = (str(event.get("country", "")).upper(), dt.strftime("%Y-%m-%dT%H:%M"), canon)
+        tv = index.get(key)
+        if not tv:
+            continue
+        actual_text = _tv_actual_text(tv, event)
+        if actual_text:
+            event["actual"] = actual_text
+            event["actual_source"] = "TradingView"
+            updated += 1
+    return updated
+
+
 def _merge_calendar_events(existing, incoming):
       merged = {}
       for event in [*existing, *incoming]:
@@ -398,27 +552,51 @@ def background_calendar_sync():
             if r.status_code == 200:
                 raw_data = r.json()
                 if isinstance(raw_data, list) and raw_data:
-                    existing_data = []
-                    if CACHE_FILE.exists():
+                    with g_calendar_file_lock:
+                        existing_data = []
+                        if CACHE_FILE.exists():
+                            try:
+                                with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                                    cached_data = json.load(f)
+                                    if isinstance(cached_data, list):
+                                        existing_data = cached_data
+                            except Exception:
+                                pass
+                        merged_data = _merge_calendar_events(existing_data, raw_data)
                         try:
-                            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                                cached_data = json.load(f)
-                                if isinstance(cached_data, list):
-                                    existing_data = cached_data
+                            sync_tradingview_actuals(merged_data)
                         except Exception:
                             pass
-                    merged_data = _merge_calendar_events(existing_data, raw_data)
-                    cutoff = datetime.now(timezone.utc) - timedelta(days=14)
-                    pruned_data = [
-                        ev for ev in merged_data
-                        if (_event_datetime(ev) or cutoff) >= cutoff
-                    ]
-                    with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                        json.dump(pruned_data, f, indent=2)
+                        cutoff = datetime.now(timezone.utc) - timedelta(days=14)
+                        pruned_data = [
+                            ev for ev in merged_data
+                            if (_event_datetime(ev) or cutoff) >= cutoff
+                        ]
+                        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                            json.dump(pruned_data, f, indent=2)
                     load_cached_calendar()
         except Exception:
             pass
         time.sleep(900)
+
+
+def background_actual_sync():
+    """Refresh released actual numbers every minute for timely post-news plans."""
+    while True:
+        try:
+            with g_calendar_file_lock:
+                if CACHE_FILE.exists():
+                    with open(CACHE_FILE, "r", encoding="utf-8") as f:
+                        cached_data = json.load(f)
+                    if isinstance(cached_data, list):
+                        updated = sync_tradingview_actuals(cached_data)
+                        if updated:
+                            with open(CACHE_FILE, "w", encoding="utf-8") as f:
+                                json.dump(cached_data, f, indent=2)
+                            load_cached_calendar()
+        except Exception:
+            pass
+        time.sleep(60)
 
 
 def background_news_sync():
@@ -1477,6 +1655,7 @@ HTML_TEMPLATE = """
           <span id="playbook-primary" style="font-family:'JetBrains Mono'; font-size:11px; color:#94a3b8;"></span>
         </div>
       </div>
+      <div id="playbook-gate" style="display:none; margin-bottom:10px; padding:9px 12px; border-radius:8px; font-size:12px; line-height:1.45; font-weight:700;"></div>
       <div class="pb-settings">
         <label>RISK MODE
           <select id="pb-risk">
@@ -1501,6 +1680,10 @@ HTML_TEMPLATE = """
             <option value="180">3 minutes</option>
             <option value="300">5 minutes</option>
           </select>
+        </label>
+        <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+          <input id="pb-safe" type="checkbox" checked style="width:auto; accent-color:#38bdf8;">
+          SAFE MODE (no forecast-only trades)
         </label>
       </div>
       <div id="pb-alerts" style="display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin:0 0 12px; padding:8px 10px; border-radius:8px; background:rgba(15,23,42,0.6); border:1px solid rgba(148,163,184,0.18); font-size:11px; color:#94a3b8;">
@@ -1929,7 +2112,7 @@ HTML_TEMPLATE = """
     }
 
     // ---- News Playbook (plan ahead) ----
-    const PLAYBOOK_DEFAULTS = { risk_mode: 'balanced', max_lead_minutes: 15, min_confidence: 60, binary_expiry_seconds: 60 };
+    const PLAYBOOK_DEFAULTS = { risk_mode: 'balanced', max_lead_minutes: 15, min_confidence: 60, binary_expiry_seconds: 60, safe_mode: true };
     let playbookSettings = { ...PLAYBOOK_DEFAULTS };
     try {
       Object.assign(playbookSettings, JSON.parse(localStorage.getItem('newsPlaybook') || '{}'));
@@ -1944,6 +2127,8 @@ HTML_TEMPLATE = """
       if (conf) conf.value = String(playbookSettings.min_confidence);
       const expiry = document.getElementById('pb-expiry');
       if (expiry) expiry.value = String(playbookSettings.binary_expiry_seconds);
+      const safe = document.getElementById('pb-safe');
+      if (safe) safe.checked = playbookSettings.safe_mode !== false;
     }
 
     function savePlaybookSettings() {
@@ -1951,18 +2136,20 @@ HTML_TEMPLATE = """
       const lead = document.getElementById('pb-lead');
       const conf = document.getElementById('pb-minconf');
       const expiry = document.getElementById('pb-expiry');
+      const safe = document.getElementById('pb-safe');
       playbookSettings = {
         risk_mode: risk ? risk.value : PLAYBOOK_DEFAULTS.risk_mode,
         max_lead_minutes: lead ? parseInt(lead.value, 10) : PLAYBOOK_DEFAULTS.max_lead_minutes,
         min_confidence: conf ? Math.max(30, Math.min(90, parseInt(conf.value, 10) || 60)) : PLAYBOOK_DEFAULTS.min_confidence,
-        binary_expiry_seconds: expiry ? parseInt(expiry.value, 10) : PLAYBOOK_DEFAULTS.binary_expiry_seconds
+        binary_expiry_seconds: expiry ? parseInt(expiry.value, 10) : PLAYBOOK_DEFAULTS.binary_expiry_seconds,
+        safe_mode: safe ? safe.checked : PLAYBOOK_DEFAULTS.safe_mode
       };
       localStorage.setItem('newsPlaybook', JSON.stringify(playbookSettings));
       updateStatus();
     }
 
     function bindPlaybookControls() {
-      ['pb-risk', 'pb-lead', 'pb-minconf', 'pb-expiry'].forEach(id => {
+      ['pb-risk', 'pb-lead', 'pb-minconf', 'pb-expiry', 'pb-safe'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.addEventListener('change', savePlaybookSettings);
       });
@@ -2111,9 +2298,17 @@ HTML_TEMPLATE = """
       wrap.appendChild(head);
 
       wrap.appendChild(pbLine(
-        `Conf ${row.confidence}% (${row.confidence_label}) • Spike ${row.spike_chance}% (${row.spike_label})`,
+        `Conf ${row.confidence}% (${row.confidence_label}) • Spike ${row.spike_chance}% (${row.spike_label})` + (row.speculative ? ' • FORECAST-ONLY (speculative)' : ''),
         "font-family:'JetBrains Mono'; font-size:11px; color:#cbd5e1;"
       ));
+
+      if (row.action) {
+        const actionColor = row.action === 'CONDITIONAL' ? '#34d399' : row.action === 'NO_TRADE' ? '#f87171' : '#fbbf24';
+        wrap.appendChild(pbLine(
+          `Action: ${row.action}` + (row.action === 'NO_TRADE' ? ' — do not enter' : row.action === 'WAIT' ? ' — wait for a qualifying setup' : row.action === 'WAIT_CONFIRMATION' ? ' — wait for 1m close outside pre-news range, no sweep' : ''),
+          `font-family:'JetBrains Mono'; font-size:10.5px; font-weight:700; margin-top:4px; color:${actionColor};`
+        ));
+      }
 
       const bar = document.createElement('div');
       bar.className = 'radar-bar';
@@ -2164,7 +2359,11 @@ HTML_TEMPLATE = """
       const windows = row.entry_windows || [];
       if (windows.length) {
         const parts = windows.map(w => `${w.lead_minutes}m ${formatBd(w.at, false)} ${w.allowed ? '✓' : '·'}`);
-        wrap.appendChild(pbLine('Pre-entry: ' + parts.join(' • '), "font-family:'JetBrains Mono'; font-size:10.5px; color:#94a3b8; margin-top:5px;"));
+        const blocked = windows.every(w => !w.allowed) && windows[0] && windows[0].blocked_reason;
+        wrap.appendChild(pbLine(
+          'Pre-entry: ' + parts.join(' • ') + (blocked ? ' — blocked: ' + blocked : ''),
+          "font-family:'JetBrains Mono'; font-size:10.5px; color:#94a3b8; margin-top:5px;"
+        ));
       }
 
       if (row.reasons && row.reasons.length) {
@@ -2207,7 +2406,22 @@ HTML_TEMPLATE = """
       if (primary) {
         primary.textContent = pb.primary
           ? `Plan: ${pb.primary.symbol} ${pb.primary.direction} (${pb.primary.confidence}%)`
-          : 'Plan: WAIT';
+          : 'Plan: NO TRADE / WAIT';
+      }
+
+      const gateEl = document.getElementById('playbook-gate');
+      if (gateEl) {
+        const gate = pb.trade_gate || {};
+        if (gate.label) {
+          gateEl.style.display = 'block';
+          const gateConfirmOnly = String(gate.label || '').startsWith('POST-RELEASE');
+          gateEl.textContent = `${gate.allow_trade ? '✅' : gateConfirmOnly ? '⏳' : '⛔'} ${gate.label} — ${gate.reason || ''}`;
+          gateEl.style.background = gate.allow_trade ? 'rgba(16,185,129,0.12)' : gateConfirmOnly ? 'rgba(251,191,36,0.12)' : 'rgba(239,68,68,0.12)';
+          gateEl.style.border = gate.allow_trade ? '1px solid rgba(52,211,153,0.4)' : gateConfirmOnly ? '1px solid rgba(251,191,36,0.45)' : '1px solid rgba(248,113,113,0.45)';
+          gateEl.style.color = gate.allow_trade ? '#a7f3d0' : gateConfirmOnly ? '#fde68a' : '#fecaca';
+        } else {
+          gateEl.style.display = 'none';
+        }
       }
 
       const box = document.getElementById('playbook-symbols');
@@ -2413,6 +2627,7 @@ HTML_TEMPLATE = """
         statusParams.set('lead', String(playbookSettings.max_lead_minutes));
         statusParams.set('min_confidence', String(playbookSettings.min_confidence));
         statusParams.set('expiry', String(playbookSettings.binary_expiry_seconds));
+        statusParams.set('safe', playbookSettings.safe_mode === false ? '0' : '1');
         const statusUrl = '/api/status?' + statusParams.toString();
         const res = await fetch(statusUrl);
         const data = await res.json();
@@ -3264,7 +3479,8 @@ def api_status():
           "market_updated_at": g_market_updated_at,
           "dxy_updated_at": g_dxy_updated_at,
           "calendar_updated_at": g_calendar_updated_at.isoformat() if g_calendar_updated_at else None,
-          "refresh_intervals": {"market_quotes_seconds": 30, "economic_calendar_minutes": 30, "dashboard_seconds": 5},
+          "refresh_intervals": {"market_quotes_seconds": 30, "economic_calendar_minutes": 30, "actual_numbers_seconds": 60, "dashboard_seconds": 5},
+          "actual_numbers_provider": "TradingView public economic calendar endpoint",
           "research_links_are_ingested": False,
         },
         "paper": paper,
@@ -3306,6 +3522,7 @@ def start_background_tasks():
     load_cached_calendar()
     ensure_paper_ledger()
     threading.Thread(target=background_calendar_sync, daemon=True).start()
+    threading.Thread(target=background_actual_sync, daemon=True).start()
     threading.Thread(target=background_news_sync, daemon=True).start()
     threading.Thread(target=background_paper_monitor, daemon=True).start()
     threading.Thread(target=background_alert_loop, daemon=True).start()
