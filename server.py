@@ -1567,14 +1567,63 @@ HTML_TEMPLATE = """
     .pillar-verdict { font-family: 'JetBrains Mono'; font-size: 11px; font-weight: 800; color: #f59e0b; margin-bottom: 6px; }
     .pillar-desc { font-size: 12px; color: #94a3b8; line-height: 1.6; }
 
-    .cal-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 10px; }
-    .cal-table th { text-align: left; padding: 12px; color: var(--muted); border-bottom: 1px solid var(--card-border); font-family: 'JetBrains Mono'; font-size: 11px; text-transform: uppercase; }
-    .cal-table td { padding: 12px; border-bottom: 1px solid #141c2e; }
-    .cal-table tr:hover { background: rgba(0, 242, 254, 0.04); cursor: pointer; }
-    .cal-table tr.selected-event { background: rgba(16, 185, 129, 0.10); }
+    .cal-summary {
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      margin: 2px 0 12px; padding: 10px 14px; border-radius: 12px;
+      background: linear-gradient(135deg, rgba(0,242,254,0.08), rgba(168,85,247,0.06));
+      border: 1px solid rgba(56,189,248,0.18); color: #94a3b8;
+      font-family: 'JetBrains Mono'; font-size: 11px; letter-spacing: 0.2px;
+    }
+    .cal-summary strong { color: #e2e8f0; }
+    .cal-table-wrap { overflow-x: auto; border: 1px solid rgba(56,189,248,0.16); border-radius: 14px; background: rgba(7,12,23,0.55); }
+    .cal-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 0; min-width: 900px; }
+    .cal-table th { text-align: left; padding: 12px; color: var(--muted); background: #0a1324; border-bottom: 1px solid rgba(56,189,248,0.16); font-family: 'JetBrains Mono'; font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; position: sticky; top: 0; z-index: 1; }
+    .cal-table td { padding: 12px; border-bottom: 1px solid rgba(30,41,59,0.7); vertical-align: middle; }
+    .cal-table tbody tr:not(.cal-group-row) { transition: background 0.15s ease, transform 0.15s ease; }
+    .cal-table tbody tr:not(.cal-group-row):hover { background: rgba(0, 242, 254, 0.05); cursor: pointer; }
+    .cal-table tr.selected-event { background: linear-gradient(90deg, rgba(16,185,129,0.14), rgba(16,185,129,0.03)); box-shadow: inset 3px 0 0 #10b981; }
+    .cal-group-row td { background: rgba(15,23,42,0.85); color: #38bdf8; font-family: 'JetBrains Mono'; font-size: 10px; font-weight: 800; letter-spacing: 1.2px; text-transform: uppercase; padding: 9px 12px; border-bottom: 1px solid rgba(56,189,248,0.14); }
+    .cal-flag { display: inline-flex; align-items: center; gap: 5px; font-family: 'JetBrains Mono'; font-size: 11px; font-weight: 800; color: #e2e8f0; }
+    .cal-event-title { display: block; color: #f8fafc; font-size: 13px; font-weight: 750; line-height: 1.35; }
+    .cal-event-sub { display: block; color: #64748b; font-size: 10.5px; margin-top: 3px; font-family: 'JetBrains Mono'; }
+    .cal-impact-pill { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 999px; font-family: 'JetBrains Mono'; font-size: 9.5px; font-weight: 800; letter-spacing: 0.4px; }
+    .cal-impact-pill.high { color: #fca5a5; background: rgba(239,68,68,0.14); border: 1px solid rgba(248,113,113,0.35); }
+    .cal-impact-pill.medium { color: #fcd34d; background: rgba(245,158,11,0.12); border: 1px solid rgba(251,191,36,0.3); }
+    .cal-actual.has { color: #34d399; font-weight: 800; }
+    .cal-surprise { display: inline-block; margin-top: 4px; padding: 2px 6px; border-radius: 5px; font-family: 'JetBrains Mono'; font-size: 9px; font-weight: 800; letter-spacing: 0.3px; }
+    .cal-surprise.above { color: #fbbf24; background: rgba(245,158,11,0.12); border: 1px solid rgba(251,191,36,0.3); }
+    .cal-surprise.below { color: #38bdf8; background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.25); }
+    .cal-surprise.inline { color: #94a3b8; background: rgba(148,163,184,0.1); border: 1px solid rgba(148,163,184,0.22); }
     .cal-tabs { display: flex; gap: 6px; }
-    .cal-tab { background: #070c17; color: var(--muted); border: 1px solid var(--card-border); border-radius: 6px; padding: 6px 10px; cursor: pointer; font-weight: 700; }
-    .cal-tab.active { color: var(--accent); border-color: var(--accent); }
+    .cal-tab { background: #070c17; color: var(--muted); border: 1px solid var(--card-border); border-radius: 8px; padding: 7px 12px; cursor: pointer; font-weight: 800; font-size: 11px; }
+    .cal-tab.active { color: var(--accent); border-color: var(--accent); background: rgba(0,242,254,0.08); }
+    .cal-cards { display: none; }
+    .cal-card {
+      position: relative; padding: 14px 14px 12px; border-radius: 14px;
+      background: linear-gradient(155deg, rgba(15,23,42,0.96), rgba(8,15,28,0.98));
+      border: 1px solid rgba(148,163,184,0.18); box-shadow: 0 8px 22px rgba(0,0,0,0.28);
+      cursor: pointer; transition: transform 0.15s ease, border-color 0.15s ease;
+    }
+    .cal-card:active { transform: scale(0.995); }
+    .cal-card.high { border-left: 3px solid #ef4444; }
+    .cal-card.medium { border-left: 3px solid #f59e0b; }
+    .cal-card.selected { border-color: rgba(52,211,153,0.65); box-shadow: 0 0 0 1px rgba(52,211,153,0.28), 0 10px 24px rgba(0,0,0,0.32); }
+    .cal-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .cal-card-title { color: #f8fafc; font-size: 14px; font-weight: 800; line-height: 1.35; }
+    .cal-card-meta { color: #94a3b8; font-family: 'JetBrains Mono'; font-size: 10.5px; line-height: 1.6; margin: 5px 0 10px; }
+    .cal-card-values { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 7px; }
+    .cal-value-box { padding: 7px 8px; border-radius: 9px; background: rgba(7,12,23,0.78); border: 1px solid rgba(148,163,184,0.14); }
+    .cal-value-box span { display: block; color: #64748b; font-size: 9px; font-family: 'JetBrains Mono'; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 2px; }
+    .cal-value-box strong { display: block; color: #e2e8f0; font-family: 'JetBrains Mono'; font-size: 12px; }
+    .cal-value-box.actual strong { color: #34d399; }
+    .cal-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 9px; color: #64748b; font-family: 'JetBrains Mono'; font-size: 9.5px; }
+    .cal-status-pill { padding: 2px 7px; border-radius: 999px; font-size: 8.5px; font-weight: 800; letter-spacing: 0.4px; white-space: nowrap; }
+    .cal-status-pill.live { color: #34d399; background: rgba(16,185,129,0.14); border: 1px solid rgba(52,211,153,0.4); }
+    .cal-status-pill.soon { color: #fbbf24; background: rgba(245,158,11,0.12); border: 1px solid rgba(251,191,36,0.35); }
+    .cal-status-pill.released { color: #38bdf8; background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.28); }
+    .cal-status-pill.upcoming { color: #94a3b8; background: rgba(148,163,184,0.09); border: 1px solid rgba(148,163,184,0.22); }
+    .cal-footnote { margin-top: 12px; color: #64748b; font-size: 11px; line-height: 1.65; }
+    .cal-footnote strong { color: #94a3b8; }
     .risk-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 14px 0; }
     .risk-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: var(--muted); font-size: 12px; font-weight: 700; }
     .risk-field input, .risk-field select { width: 100%; min-width: 0; background: #070c17; border: 1px solid var(--card-border); border-radius: 6px; color: var(--text); padding: 10px; font: 13px 'JetBrains Mono'; }
@@ -1613,6 +1662,31 @@ HTML_TEMPLATE = """
     @media(max-width: 600px) { .risk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .impact-high { color: var(--red); font-weight: 800; }
     .impact-med { color: var(--gold); font-weight: 800; }
+    @media(max-width: 760px) {
+      body { padding: 12px; }
+      .container { width: 100%; }
+      header { flex-direction: column; align-items: flex-start; gap: 10px; }
+      .logo { font-size: 17px; flex-wrap: wrap; line-height: 1.45; }
+      .countdown-banner { font-size: 25px; padding: 14px 10px; letter-spacing: 1px; }
+      .bias-text { font-size: 25px; }
+      .bias-box { padding: 16px; }
+      .card { padding: 16px; border-radius: 14px; }
+      .quick-nav-bar { padding: 12px; }
+      .quick-nav-btn { padding: 8px 11px; font-size: 11px; }
+      .cal-table-wrap { display: none; }
+      .cal-cards { display: flex; flex-direction: column; gap: 10px; }
+      .cal-summary { font-size: 10px; padding: 9px 11px; }
+      .cal-filter-btn { padding: 6px 9px; font-size: 10.5px; }
+      .cal-tab { padding: 6px 10px; font-size: 10.5px; }
+      .gold-notice { flex-direction: column; align-items: flex-start; }
+      .gold-notice button { width: 100%; }
+    }
+    @media(max-width: 420px) {
+      .cal-card-values { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .cal-value-box { padding: 6px 5px; }
+      .cal-value-box strong { font-size: 11px; }
+      .cal-card-foot { font-size: 9px; }
+    }
   </style>
 </head>
 <body>
@@ -1861,13 +1935,14 @@ HTML_TEMPLATE = """
               <button class="cal-filter-btn" id="filter-eur" onclick="setCurrencyFilter('EUR')">🇪🇺 EUR</button>
             </div>
           </div>
-          <div style="overflow-x:auto;">
+          <div class="cal-summary" id="cal-summary">Loading macro schedule…</div>
+          <div class="cal-table-wrap">
             <table class="cal-table">
               <thead>
                 <tr>
                   <th>Currency</th>
                   <th>Event</th>
-                  <th>Target Pair</th>
+                  <th>Target</th>
                   <th>Date & Bangladesh Time (BST)</th>
                   <th>Impact</th>
                   <th>Forecast</th>
@@ -1880,6 +1955,8 @@ HTML_TEMPLATE = """
               </tbody>
             </table>
           </div>
+          <div class="cal-cards" id="cal-cards"></div>
+          <div class="cal-footnote">Forecast vs previous is <strong>not</strong> the release surprise. Markets move on <strong>actual vs forecast</strong>; wait for the actual number and a 1-minute confirmation before entry.</div>
         </div>
       </div>
 
@@ -2858,14 +2935,106 @@ HTML_TEMPLATE = """
       });
     }
 
+    const CAL_FLAGS = { USD: '🇺🇸', CAD: '🇨🇦', EUR: '🇪🇺', GBP: '🇬🇧', JPY: '🇯🇵', AUD: '🇦🇺' };
+
+    function calStatusClass(status) {
+      if (status === 'LIVE') return 'live';
+      if (status === 'SOON' || status === 'AWAITING ACTUAL') return 'soon';
+      if (status === 'RELEASED') return 'released';
+      return 'upcoming';
+    }
+
+    function calSurpriseClass(surprise) {
+      if (surprise === 'ABOVE FORECAST') return 'above';
+      if (surprise === 'BELOW FORECAST') return 'below';
+      return 'inline';
+    }
+
+    function makeCalendarStatus(status) {
+      const pill = document.createElement('span');
+      pill.className = 'cal-status-pill ' + calStatusClass(status);
+      pill.textContent = status;
+      return pill;
+    }
+
+    function makeCalendarSurprise(surprise) {
+      if (!surprise) return null;
+      const pill = document.createElement('span');
+      pill.className = 'cal-surprise ' + calSurpriseClass(surprise);
+      pill.textContent = surprise;
+      return pill;
+    }
+
+    function makeCalendarCard(ev, selectedEventId) {
+      const card = document.createElement('div');
+      card.className = 'cal-card ' + (ev.impact === 'High' ? 'high' : 'medium') + (ev.event_id === selectedEventId ? ' selected' : '');
+      const top = document.createElement('div');
+      top.className = 'cal-card-top';
+      const flag = document.createElement('span');
+      flag.className = 'cal-flag';
+      flag.textContent = `${CAL_FLAGS[ev.country] || '🌐'} ${ev.country}`;
+      top.append(flag, makeCalendarStatus(ev.status || 'UPCOMING'));
+
+      const title = document.createElement('div');
+      title.className = 'cal-card-title';
+      title.textContent = ev.title || 'Macro event';
+
+      const meta = document.createElement('div');
+      meta.className = 'cal-card-meta';
+      meta.textContent = `${ev.date_label || ''} • ${ev.time_bd || ''} BD • ${ev.time_gmt || ''} GMT`;
+
+      const values = document.createElement('div');
+      values.className = 'cal-card-values';
+      [
+        ['Forecast', ev.forecast || '—', false],
+        ['Previous', ev.previous || '—', false],
+        ['Actual', ev.actual || '—', Boolean(ev.actual)]
+      ].forEach(([label, value, isActual]) => {
+        const box = document.createElement('div');
+        box.className = 'cal-value-box' + (isActual ? ' actual' : '');
+        const name = document.createElement('span');
+        name.textContent = label;
+        const strong = document.createElement('strong');
+        strong.textContent = value;
+        box.append(name, strong);
+        values.appendChild(box);
+      });
+
+      const foot = document.createElement('div');
+      foot.className = 'cal-card-foot';
+      const target = document.createElement('span');
+      target.textContent = 'Target: ' + (ev.target_pair || 'GOLD / EURUSD');
+      foot.appendChild(target);
+      const surprise = makeCalendarSurprise(ev.surprise);
+      if (surprise) foot.appendChild(surprise);
+
+      card.append(top, title, meta, values, foot);
+      card.addEventListener('click', () => {
+        selectedEventId = ev.event_id;
+        updateStatus();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      });
+      return card;
+    }
+
     function renderCalendar(data) {
       const body = document.getElementById('cal-body');
+      const cards = document.getElementById('cal-cards');
+      const summary = document.getElementById('cal-summary');
       const rawEvents = calendarView === 'past' ? data.calendar_past : data.calendar_upcoming;
       let events = currentCurrencyFilter === 'ALL' ? rawEvents : rawEvents.filter(e => e.country === currentCurrencyFilter);
       if (highImpactOnly) {
         events = events.filter(e => e.impact === 'High');
       }
       body.replaceChildren();
+      if (cards) cards.replaceChildren();
+      const highCount = events.filter(e => e.impact === 'High').length;
+      const releasedCount = events.filter(e => e.status === 'RELEASED').length;
+      if (summary) {
+        summary.innerHTML = events.length
+          ? `<span><strong>${events.length}</strong> events • <strong>${highCount}</strong> high impact • <strong>${releasedCount}</strong> released</span><span>Bangladesh time (BST) • tap an event to load its plan</span>`
+          : `<span>No events for this filter.</span><span>Bangladesh time (BST)</span>`;
+      }
       if (!events.length) {
         const row = body.insertRow();
         const cell = row.insertCell();
@@ -2876,37 +3045,80 @@ HTML_TEMPLATE = """
         return;
       }
 
+      let currentDate = '';
       events.forEach(ev => {
+        if (ev.date_label && ev.date_label !== currentDate) {
+          currentDate = ev.date_label;
+          const groupRow = body.insertRow();
+          groupRow.className = 'cal-group-row';
+          const groupCell = groupRow.insertCell();
+          groupCell.colSpan = 8;
+          groupCell.textContent = `${currentDate} • Bangladesh time (BST)`;
+        }
         const row = body.insertRow();
         if (ev.event_id === data.selected_event_id) row.classList.add('selected-event');
-        const values = [ev.country || 'USD', ev.title, ev.target_pair || 'GOLD/EURUSD', ev.formatted_time, ev.impact, ev.forecast || '—', ev.previous || '—', ev.actual || '—'];
-        values.forEach((value, index) => {
-          const cell = row.insertCell();
-          if (index === 0) {
-            const badge = document.createElement('span');
-            badge.className = 'badge';
-            badge.textContent = value;
-            cell.replaceChildren(badge);
-          } else if (index === 1) {
-            const title = document.createElement('strong');
-            title.textContent = value;
-            cell.replaceChildren(title);
-          } else if (index === 2) {
-            cell.style.fontFamily = "'JetBrains Mono'";
-            cell.style.color = '#00f2fe';
-            cell.style.fontWeight = '700';
-            cell.textContent = value;
-          } else {
-            cell.textContent = index === 4 ? '● ' + value : value;
-          }
-          if (index === 4) cell.className = value === 'High' ? 'impact-high' : 'impact-med';
-          if (index === 3 || index > 4) cell.style.fontFamily = "'JetBrains Mono'";
-        });
+
+        const currencyCell = row.insertCell();
+        const flag = document.createElement('span');
+        flag.className = 'cal-flag';
+        flag.textContent = `${CAL_FLAGS[ev.country] || '🌐'} ${ev.country || 'USD'}`;
+        currencyCell.appendChild(flag);
+
+        const eventCell = row.insertCell();
+        const title = document.createElement('span');
+        title.className = 'cal-event-title';
+        title.textContent = ev.title || 'Macro event';
+        const sub = document.createElement('span');
+        sub.className = 'cal-event-sub';
+        sub.textContent = (ev.status || 'UPCOMING') + (ev.surprise ? ' • ' + ev.surprise : '');
+        eventCell.append(title, sub);
+
+        const targetCell = row.insertCell();
+        targetCell.style.fontFamily = "'JetBrains Mono'";
+        targetCell.style.color = '#00f2fe';
+        targetCell.style.fontWeight = '700';
+        targetCell.textContent = ev.target_pair || 'GOLD / EURUSD';
+
+        const timeCell = row.insertCell();
+        timeCell.style.fontFamily = "'JetBrains Mono'";
+        timeCell.style.lineHeight = '1.5';
+        const timeMain = document.createElement('div');
+        timeMain.textContent = `${ev.time_bd || ''} BD`;
+        const timeSub = document.createElement('div');
+        timeSub.style.color = '#64748b';
+        timeSub.style.fontSize = '10px';
+        timeSub.textContent = `${ev.time_gmt || ''} GMT`;
+        timeCell.append(timeMain, timeSub);
+
+        const impactCell = row.insertCell();
+        const impact = document.createElement('span');
+        impact.className = 'cal-impact-pill ' + (ev.impact === 'High' ? 'high' : 'medium');
+        impact.textContent = ev.impact === 'High' ? '● HIGH' : '● MEDIUM';
+        impactCell.appendChild(impact);
+
+        const forecastCell = row.insertCell();
+        forecastCell.style.fontFamily = "'JetBrains Mono'";
+        forecastCell.textContent = ev.forecast || '—';
+
+        const previousCell = row.insertCell();
+        previousCell.style.fontFamily = "'JetBrains Mono'";
+        previousCell.textContent = ev.previous || '—';
+
+        const actualCell = row.insertCell();
+        actualCell.style.fontFamily = "'JetBrains Mono'";
+        const actualText = document.createElement('span');
+        actualText.className = ev.actual ? 'cal-actual has' : '';
+        actualText.textContent = ev.actual || '—';
+        actualCell.appendChild(actualText);
+        const surprise = makeCalendarSurprise(ev.surprise);
+        if (surprise) actualCell.appendChild(document.createElement('br')), actualCell.appendChild(surprise);
+
         row.addEventListener('click', () => {
           selectedEventId = ev.event_id;
           updateStatus();
           window.scrollTo({ top: 0, behavior: 'smooth' });
         });
+        if (cards) cards.appendChild(makeCalendarCard(ev, data.selected_event_id));
       });
     }
 
@@ -3432,9 +3644,33 @@ def api_status():
           else "USDJPY" if country == "JPY"
           else "GOLD / EURUSD"
       )
-      ev_bst = c["_dt_utc"].astimezone(BST_TZ).strftime("%I:%M %p BD Time")
-      ev_gmt = c["_dt_utc"].astimezone(UK_TZ).strftime("%I:%M %p GMT")
+      ev_bst = c["_dt_utc"].astimezone(BST_TZ).strftime("%I:%M %p")
+      ev_gmt = c["_dt_utc"].astimezone(UK_TZ).strftime("%I:%M %p")
       ev_date = c["_dt_utc"].astimezone(BST_TZ).strftime("%d %b")
+      ev_day = c["_dt_utc"].astimezone(BST_TZ).strftime("%a, %d %b")
+      seconds = (c["_dt_utc"] - now).total_seconds()
+      actual = str(c.get("actual", "") or "").strip()
+      if actual:
+        status = "RELEASED"
+      elif seconds <= 0:
+        status = "AWAITING ACTUAL"
+      elif seconds <= 600:
+        status = "LIVE"
+      elif seconds <= 1800:
+        status = "SOON"
+      else:
+        status = "UPCOMING"
+      act_num = _number(actual)
+      fc_num = _number(c.get("forecast", ""))
+      surprise = ""
+      if act_num is not None and fc_num is not None:
+        diff = act_num - fc_num
+        if abs(diff) < 1e-9:
+          surprise = "IN LINE"
+        elif diff > 0:
+          surprise = "ABOVE FORECAST"
+        else:
+          surprise = "BELOW FORECAST"
       return {
         "event_id": c["event_id"],
         "country": country,
@@ -3443,8 +3679,15 @@ def api_status():
         "impact": c.get("impact"),
         "forecast": c.get("forecast"),
         "previous": c.get("previous"),
-        "actual": c.get("actual", ""),
-        "formatted_time": f"{ev_date} • {ev_bst} ({ev_gmt})"
+        "actual": actual,
+        "actual_source": c.get("actual_source", ""),
+        "formatted_time": f"{ev_date} • {ev_bst} BD ({ev_gmt} GMT)",
+        "date_label": ev_day,
+        "time_bd": ev_bst,
+        "time_gmt": ev_gmt,
+        "seconds_to_event": round(seconds, 1),
+        "status": status,
+        "surprise": surprise,
       }
 
     visible_impacts = {"High", "Medium"}
