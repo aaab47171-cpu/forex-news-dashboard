@@ -39,7 +39,7 @@ class PlaybookSettingsTests(unittest.TestCase):
         defaults = parse_settings(None)
         self.assertEqual(defaults["risk_mode"], "balanced")
         self.assertEqual(defaults["max_lead_minutes"], 15)
-        self.assertEqual(defaults["min_confidence"], 60)
+        self.assertEqual(defaults["min_confidence"], 70)
         self.assertEqual(defaults["binary_expiry_seconds"], 60)
         self.assertTrue(defaults["safe_mode"])
 
@@ -250,7 +250,7 @@ class PlaybookEngineTests(unittest.TestCase):
         self.assertFalse(book["trade_gate"]["allow_trade"])
         self.assertIn("NO TRADE", book["trade_gate"]["label"])
         self.assertEqual(len(book["symbols"]), 4)
-        self.assertGreaterEqual(len(book["timeline"]), 10)
+        self.assertGreaterEqual(len(book["timeline"]), 7)
         self.assertGreaterEqual(len(book["checklist"]), 5)
 
     def test_safe_mode_blocks_forecast_only_entries_and_binary(self):
@@ -278,7 +278,12 @@ class PlaybookEngineTests(unittest.TestCase):
 
     def test_actual_release_uses_actual_vs_forecast_not_forecast_vs_previous(self):
         event = make_event(forecast="0.2%", previous="0.3%", actual="0.4%")
-        book = self.run_book(event=event)
+        book = self.run_book(
+            event=event,
+            dxy_trends={"1h": {"trend": "bullish"}, "4h": {"trend": "bullish"}},
+            vix=15.0,
+            daily_chg={"US10Y": 0.05, "GOLD": -0.5},
+        )
         self.assertEqual(book["expectation"]["basis"], "actual_vs_forecast")
         self.assertFalse(book["expectation"]["speculative"])
         self.assertEqual(book["direction_summary"], "USD BULLISH")
@@ -290,7 +295,13 @@ class PlaybookEngineTests(unittest.TestCase):
 
     def test_post_release_uses_actual_but_requires_confirmation_and_blocks_expired_binary(self):
         event = make_event(forecast="0.2%", previous="0.3%", actual="0.4%")
-        book = self.run_book(event=event, now=EVENT_TIME + timedelta(seconds=30))
+        book = self.run_book(
+            event=event,
+            now=EVENT_TIME + timedelta(seconds=30),
+            dxy_trends={"1h": {"trend": "bullish"}, "4h": {"trend": "bullish"}},
+            vix=15.0,
+            daily_chg={"US10Y": 0.05, "GOLD": -0.5},
+        )
         self.assertEqual(book["status"], "POST-RELEASE")
         self.assertEqual(book["direction_summary"], "USD BULLISH")
         self.assertFalse(book["trade_gate"]["allow_trade"])
@@ -306,7 +317,7 @@ class PlaybookEngineTests(unittest.TestCase):
         event = make_event(forecast="0.4%", previous="0.3%", actual="0.6%")
         book = self.run_book(
             event=event,
-            now=EVENT_TIME - timedelta(seconds=20),
+            now=EVENT_TIME - timedelta(seconds=5),
             settings={"safe_mode": False},
         )
         row = self.rows(book)["GOLD"]
@@ -357,13 +368,13 @@ class PlaybookEngineTests(unittest.TestCase):
         rows = self.rows(self.run_book())
         for row in rows.values():
             binary = row["binary"]
-            self.assertEqual(binary["entry_at"], "2026-12-15T13:29:30+00:00")
-            self.assertEqual(binary["expiry_at"], "2026-12-15T13:30:30+00:00")
+            self.assertEqual(binary["entry_at"], "2026-12-15T13:29:50+00:00")
+            self.assertEqual(binary["expiry_at"], "2026-12-15T13:31:00+00:00")
             self.assertEqual(binary["expiry_seconds"], 60)
 
     def test_binary_expiry_option(self):
         rows = self.rows(self.run_book(settings={"binary_expiry_seconds": 300}))
-        self.assertEqual(rows["GOLD"]["binary"]["expiry_at"], "2026-12-15T13:34:30+00:00")
+        self.assertEqual(rows["GOLD"]["binary"]["expiry_at"], "2026-12-15T13:35:00+00:00")
 
     def test_confidence_score_is_capped_below_certainty(self):
         expectation = usd_expectation(make_event())
@@ -385,7 +396,7 @@ class PlaybookEngineTests(unittest.TestCase):
 
     def test_high_sweep_blocks_binary_and_lowers_confidence(self):
         event = make_event(forecast="0.4%", previous="0.3%", actual="0.6%")
-        far = self.rows(self.run_book(event=event))["GOLD"]
+        far = self.rows(self.run_book(event=event, settings={"min_confidence": 60}))["GOLD"]
         near_technicals = {
             **self.technicals,
             "GOLD": {**self.technicals["GOLD"], "support": 3698.0},
@@ -431,3 +442,95 @@ class PlaybookEngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SentimentAndRegimeTests(unittest.TestCase):
+    def test_weighted_lexicon_and_negation(self):
+        from market_intel import classify_headline_sentiment
+
+        bull = classify_headline_sentiment("Fed stays hawkish as hot inflation beats")
+        self.assertEqual(bull["tag"], "USD BUY / GOLD SELL")
+        self.assertGreater(bull["usd_score"], 0)
+        self.assertEqual(bull["model"], "fx_lexicon")
+
+        negated = classify_headline_sentiment("Fed is not hawkish on rates")
+        self.assertLessEqual(negated["usd_score"], 0)
+
+    def test_surprise_vs_consensus_tiers(self):
+        from news_playbook import surprise_vs_consensus
+
+        s = surprise_vs_consensus({"actual": "0.6%", "forecast": "0.4%", "previous": "0.3%"})
+        self.assertTrue(s["has_actual"])
+        self.assertEqual(s["tier"], "EXTREME")
+        self.assertGreater(s["surprise_pct"], 0)
+
+    def test_regime_filter_blocks_high_vix_and_counter_trend(self):
+        from news_playbook import regime_filter
+
+        high_vol = regime_filter({}, vix=32.5, usd_bias="bullish")
+        self.assertTrue(high_vol["block_trade"])
+        self.assertEqual(high_vol["regime"], "HIGH_VOL")
+
+        counter = regime_filter(
+            {"1h": {"trend": "bearish"}, "4h": {"trend": "bearish"}},
+            vix=18.0,
+            usd_bias="bullish",
+        )
+        self.assertTrue(counter["block_trade"])
+        self.assertEqual(counter["regime"], "COUNTER_TREND")
+
+    def test_cross_asset_confirmation(self):
+        from news_playbook import cross_asset_confirmation
+
+        aligned = cross_asset_confirmation("bullish", us10y_change=0.05, gold_change=-0.8)
+        self.assertTrue(aligned["aligned"])
+        self.assertEqual(aligned["confirmations"], 2)
+
+        conflict = cross_asset_confirmation("bullish", us10y_change=-0.04, gold_change=0.9)
+        self.assertFalse(conflict["aligned"])
+        self.assertEqual(conflict["conflicts"], 2)
+
+    def test_hard_block_when_vix_high(self):
+        from news_playbook import compute_news_playbook
+
+        book = compute_news_playbook(
+            event=make_event(forecast="0.2%", previous="0.3%", actual="0.4%"),
+            now=EVENT_TIME - timedelta(hours=5),
+            prices={"GOLD": 3700.0, "EURUSD": 1.0733, "USDJPY": 161.90, "USDCAD": 1.4431},
+            atrs={"GOLD": 2.0, "EURUSD": 0.00025, "USDJPY": 0.04, "USDCAD": 0.0004},
+            window_moves={},
+            technicals={
+                "GOLD": {"tech_bias": "BUY ▲ (BULLISH)"},
+                "EURUSD": {"tech_bias": "NEUTRAL"},
+                "USDJPY": {"tech_bias": "BUY ▲ (BULLISH)"},
+                "USDCAD": {"tech_bias": "NEUTRAL"},
+            },
+            daily_chg={"US10Y": 0.05, "GOLD": -0.5},
+            dxy_trends={"1h": {"trend": "bullish"}, "4h": {"trend": "bullish"}},
+            vix=35.0,
+        )
+        self.assertFalse(book["trade_gate"]["allow_trade"])
+        self.assertEqual(book["trade_gate"]["label"], "NO TRADE / AVOID")
+
+    def test_missing_regime_data_does_not_block(self):
+        from news_playbook import compute_news_playbook
+
+        book = compute_news_playbook(
+            event=make_event(forecast="0.2%", previous="0.3%", actual="0.4%"),
+            now=EVENT_TIME - timedelta(hours=5),
+            prices={"GOLD": 3700.0, "EURUSD": 1.0733, "USDJPY": 161.90, "USDCAD": 1.4431},
+            atrs={"GOLD": 2.0, "EURUSD": 0.00025, "USDJPY": 0.04, "USDCAD": 0.0004},
+            window_moves={},
+            technicals={
+                "GOLD": {"tech_bias": "BUY ▲ (BULLISH)"},
+                "EURUSD": {"tech_bias": "NEUTRAL"},
+                "USDJPY": {"tech_bias": "BUY ▲ (BULLISH)"},
+                "USDCAD": {"tech_bias": "NEUTRAL"},
+            },
+            daily_chg={"US10Y": 0.05, "GOLD": -0.5},
+            dxy_trends={"1h": {"trend": "bullish"}, "4h": {"trend": "bullish"}},
+            vix=None,
+        )
+        self.assertTrue(book["trade_gate"]["allow_trade"])
+        self.assertFalse(book["regime"]["block_trade"])
+        self.assertIn("DATA_UNAVAILABLE", book["regime"]["flags"])

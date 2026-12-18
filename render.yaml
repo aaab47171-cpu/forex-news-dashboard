@@ -2,14 +2,18 @@ services:
   - type: web
     name: risk-first-market-dashboard
     runtime: docker
-    plan: free
+    plan: starter
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /healthz
     autoDeploy: true
+    disk:
+      name: market-dashboard-data
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: APP_DATA_DIR
-        value: /tmp/market-dashboard-data
+        value: /var/data
       - key: DISCORD_WEBHOOK_URL
         sync: false
       - key: DASHBOARD_ACCESS_KEY

@@ -24,9 +24,9 @@ RISK_MODES: dict[str, dict[str, float]] = {
 DEFAULT_SETTINGS = {
     "risk_mode": "balanced",
     "max_lead_minutes": 15,
-    "min_confidence": 60,
+    "min_confidence": 70,
     "binary_expiry_seconds": 60,
-    "binary_lead_seconds": 30,
+    "binary_lead_seconds": 10,
     "safe_mode": True,
 }
 
@@ -441,7 +441,7 @@ def _binary_plan(
     released: bool = False,
 ) -> dict[str, Any]:
     entry_at = event_dt - timedelta(seconds=settings["binary_lead_seconds"])
-    expiry_at = entry_at + timedelta(seconds=settings["binary_expiry_seconds"])
+    expiry_at = event_dt + timedelta(seconds=settings["binary_expiry_seconds"])
     required = settings["min_confidence"] + 10
     now = now.astimezone(timezone.utc) if now else None
     entry_passed = released or (now is not None and now >= entry_at)
@@ -452,7 +452,7 @@ def _binary_plan(
         blocked_reason = (
             "event already released — entry window passed"
             if released
-            else "entry window passed (T-30s entry time already passed)"
+            else f"entry window passed (T-{settings['binary_lead_seconds']}s entry time already passed)"
         )
     elif sweep_level == "HIGH":
         blocked_reason = "sweep risk HIGH — first move may be a stop-run"
@@ -480,16 +480,12 @@ def _binary_plan(
 def _timeline(event_dt: datetime, settings: dict[str, Any]) -> list[dict[str, Any]]:
     return [
         {"offset_seconds": -15 * 60, "at": _iso(event_dt - timedelta(minutes=15)), "label": "T-15m", "action": "Optional pre-position only if gate allows; otherwise prepare only."},
-        {"offset_seconds": -10 * 60, "at": _iso(event_dt - timedelta(minutes=10)), "label": "T-10m", "action": "Radar live; confirm biggest mover."},
-        {"offset_seconds": -5 * 60, "at": _iso(event_dt - timedelta(minutes=5)), "label": "T-5m", "action": "Final direction check; spread check."},
-        {"offset_seconds": -settings["binary_lead_seconds"], "at": _iso(event_dt - timedelta(seconds=settings["binary_lead_seconds"])), "label": f"T-{settings['binary_lead_seconds']}s", "action": "Binary 1-min window — skip when the gate says forecast-only (no actual yet)."},
-        {"offset_seconds": -10, "at": _iso(event_dt - timedelta(seconds=10)), "label": "T-10s", "action": "Forex last entry only if gate allows; no chasing after this."},
+        {"offset_seconds": -10 * 60, "at": _iso(event_dt - timedelta(minutes=10)), "label": "T-10m", "action": "Forex Pre-News Entry Window opens (T-10m to T-5m)."},
+        {"offset_seconds": -5 * 60, "at": _iso(event_dt - timedelta(minutes=5)), "label": "T-5m", "action": "Forex Pre-News Entry Window closes; max hold 30s-60s."},
+        {"offset_seconds": -settings["binary_lead_seconds"], "at": _iso(event_dt - timedelta(seconds=settings["binary_lead_seconds"])), "label": f"T-{settings['binary_lead_seconds']}s", "action": "Binary Entry (29:50s) — expiry at :31:00 (T+60s)."},
         {"offset_seconds": 0, "at": _iso(event_dt), "label": "T+0", "action": "Release. Do not add during the first 30 seconds."},
-        {"offset_seconds": 15, "at": _iso(event_dt + timedelta(seconds=15)), "label": "T+15s", "action": "Scalp exit window; close if the spike stalls."},
-        {"offset_seconds": 30, "at": _iso(event_dt + timedelta(seconds=30)), "label": "T+30s", "action": "Retest check; reversal rule applies."},
-        {"offset_seconds": 60, "at": _iso(event_dt + timedelta(seconds=60)), "label": "T+60s", "action": "Confirmation: wait for a 1m close outside the pre-news range that is not a sweep/fakeout."},
-        {"offset_seconds": settings["binary_expiry_seconds"], "at": _iso(event_dt + timedelta(seconds=settings["binary_expiry_seconds"])), "label": "Binary expiry", "action": "Binary settles."},
-        {"offset_seconds": 15 * 60, "at": _iso(event_dt + timedelta(minutes=15)), "label": "T+15m", "action": "Forex time stop if neither SL nor TP hit."},
+        {"offset_seconds": 30, "at": _iso(event_dt + timedelta(seconds=30)), "label": "T+30s", "action": "Forex 30s scalp exit check."},
+        {"offset_seconds": 60, "at": _iso(event_dt + timedelta(seconds=60)), "label": "T+60s", "action": "Forex 1m max hold exit & Binary Expiry (:31:00)."},
     ]
 
 
@@ -522,6 +518,80 @@ def playbook_status(event: dict[str, Any] | None, now: datetime) -> dict[str, An
     }
 
 
+def surprise_vs_consensus(event: dict[str, Any]) -> dict[str, Any]:
+    """Compute normalized surprise vs. consensus score for an economic event."""
+    actual = _number(event.get("actual"))
+    forecast = _number(event.get("forecast"))
+    previous = _number(event.get("previous"))
+    if actual is not None and forecast is not None:
+        diff = actual - forecast
+        denom = abs(forecast) if abs(forecast) > 1e-9 else 1.0
+        pct = round((diff / denom) * 100.0, 2)
+        tier = "EXTREME" if abs(pct) >= 25.0 else "STRONG" if abs(pct) >= 10.0 else "MODERATE" if abs(pct) >= 2.0 else "INLINE"
+        return {"has_actual": True, "diff": round(diff, 4), "surprise_pct": pct, "tier": tier}
+    if forecast is not None and previous is not None:
+        diff = forecast - previous
+        denom = abs(previous) if abs(previous) > 1e-9 else 1.0
+        pct = round((diff / denom) * 100.0, 2)
+        return {"has_actual": False, "diff": round(diff, 4), "surprise_pct": pct, "tier": "FORECAST_ONLY"}
+    return {"has_actual": False, "diff": 0.0, "surprise_pct": 0.0, "tier": "INLINE"}
+
+
+def regime_filter(
+    dxy_trends: dict[str, dict[str, Any]] | None,
+    vix: float | None,
+    usd_bias: str,
+) -> dict[str, Any]:
+    """Block or flag trades during extreme volatility or counter-trend DXY regimes."""
+    if vix is None or dxy_trends is None:
+        return {
+            "regime": "DATA_UNAVAILABLE",
+            "block_trade": False,
+            "reason": "VIX or DXY data unavailable.",
+            "flags": ["DATA_UNAVAILABLE"],
+        }
+
+    dxy_trends = dxy_trends or {}
+    dxy_1h = str((dxy_trends.get("1h") or {}).get("trend", "unavailable"))
+    dxy_4h = str((dxy_trends.get("4h") or {}).get("trend", "unavailable"))
+    if vix is not None and vix > 30.0:
+        return {"regime": "HIGH_VOL", "block_trade": True, "reason": f"VIX {vix:.1f} > 30 (extreme volatility)"}
+    if usd_bias in ("bullish", "bearish"):
+        opposite = "bearish" if usd_bias == "bullish" else "bullish"
+        if dxy_1h == opposite and dxy_4h == opposite:
+            return {"regime": "COUNTER_TREND", "block_trade": True, "reason": f"DXY 1H/4H both {opposite} against USD {usd_bias}"}
+    return {"regime": "NORMAL", "block_trade": False, "reason": "Regime normal"}
+
+
+def cross_asset_confirmation(
+    usd_bias: str,
+    us10y_change: float | None = None,
+    gold_change: float | None = None,
+) -> dict[str, Any]:
+    """Validate USD signal against US10Y yields and Gold inverse correlation."""
+    if us10y_change is None or gold_change is None:
+        return {"conflicts": 0, "flag": "DATA_UNAVAILABLE"}
+
+    confirmations = 0
+    conflicts = 0
+    if usd_bias == "bullish":
+        if us10y_change is not None:
+            confirmations += 1 if us10y_change > 0 else 0
+            conflicts += 1 if us10y_change < 0 else 0
+        if gold_change is not None:
+            confirmations += 1 if gold_change < 0 else 0
+            conflicts += 1 if gold_change > 0 else 0
+    elif usd_bias == "bearish":
+        if us10y_change is not None:
+            confirmations += 1 if us10y_change < 0 else 0
+            conflicts += 1 if us10y_change > 0 else 0
+        if gold_change is not None:
+            confirmations += 1 if gold_change > 0 else 0
+            conflicts += 1 if gold_change < 0 else 0
+    aligned = confirmations > 0 and conflicts == 0
+    return {"aligned": aligned, "confirmations": confirmations, "conflicts": conflicts}
+
+
 def compute_news_playbook(
     event: dict[str, Any] | None,
     now: datetime,
@@ -545,6 +615,13 @@ def compute_news_playbook(
 
     status = playbook_status(event, now)
     expectation = usd_expectation(event)
+    surprise = surprise_vs_consensus(event)
+    regime = regime_filter(dxy_trends, vix, expectation["bias"])
+    cross_asset = cross_asset_confirmation(
+        expectation["bias"],
+        us10y_change=daily_chg.get("US10Y"),
+        gold_change=daily_chg.get("GOLD"),
+    )
     speculative = bool(expectation.get("speculative"))
 
     dxy_1h = str((dxy_trends.get("1h") or {}).get("trend", "unavailable"))
@@ -763,6 +840,18 @@ def compute_news_playbook(
             "reason": "Actual-based plan; enter only if spread is normal and price confirms (no sweep/fakeout).",
         }
 
+    was_actionable = bool(trade_gate.get("allow_trade"))
+    if safe_mode and was_actionable and regime.get("block_trade"):
+        trade_gate["allow_trade"] = False
+        trade_gate["label"] = "NO TRADE / AVOID"
+        trade_gate["block_reason"] = regime.get("reason", "Regime filter blocked trade.")
+        actionable = False
+    elif safe_mode and was_actionable and cross_asset.get("conflicts", 0) > 0:
+        trade_gate["allow_trade"] = False
+        trade_gate["label"] = "NO TRADE / AVOID"
+        trade_gate["block_reason"] = "Cross-asset conflict (US10Y/Gold diverges from USD signal)."
+        actionable = False
+
     return {
         **status,
         "event_id": event.get("event_id"),
@@ -775,6 +864,9 @@ def compute_news_playbook(
             "impact": event.get("impact"),
         },
         "expectation": expectation,
+        "surprise": surprise,
+        "regime": regime,
+        "cross_asset": cross_asset,
         "direction_summary": (
             f"USD {expectation['bias'].upper()}" if expectation["bias"] in {"bullish", "bearish"} else "NO CLEAR DIRECTION"
         ),

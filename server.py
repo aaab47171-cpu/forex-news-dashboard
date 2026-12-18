@@ -1345,9 +1345,30 @@ HTML_TEMPLATE = """
       background: var(--bg);
       color: var(--text);
       font-family: 'Inter', sans-serif;
-      padding: 24px;
+      font-weight: 400;
+      line-height: 1.5;
+      padding: 20px;
       min-height: 100vh;
     }
+    h1, h2, h3, .card-title, .quick-nav-label { font-weight: 700; letter-spacing: -0.01em; }
+    .subtext, .muted, small, p { font-weight: 400; }
+    .timing-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .timing-pill {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .timing-pill-title { font-size: 13px; font-weight: 700; color: var(--accent); }
+    .timing-pill-sub { font-size: 12px; font-weight: 400; color: #94a3b8; }
     .container { max-width: 1480px; width: 95%; margin: 0 auto; }
     
     .quick-nav-bar {
@@ -1704,6 +1725,18 @@ HTML_TEMPLATE = """
 
     <div class="countdown-banner" id="countdown-box">
       SYNCING REAL-TIME MARKET CLOCK...
+    </div>
+
+    <!-- Exact Entry & Alert Timing Strip -->
+    <div class="timing-strip" id="timing-strip">
+      <div class="timing-pill">
+        <div class="timing-pill-title">FOREX ENTRY: T-10m to T-5m</div>
+        <div class="timing-pill-sub">Pre-news prediction entry • Max hold 30s–1m</div>
+      </div>
+      <div class="timing-pill">
+        <div class="timing-pill-title">BINARY ENTRY: 29:50s (T-10s) → END: 31:00</div>
+        <div class="timing-pill-sub">1m10s expiry ending 1 min after news (T+60s)</div>
+      </div>
     </div>
 
     <!-- Quick Event Switcher Bar -->

@@ -15,30 +15,44 @@ NEWS_FEEDS = [
     ("Investing.com Forex", "https://www.investing.com/rss/news_1.rss"),
 ]
 
-_USD_BULL_KEYWORDS = (
-    "hawkish", "rate hike", "higher for longer", "hot inflation", "cpi beats",
-    "dollar surges", "dollar rallies", "usd climbs", "usd strengthens", "treasury yields rise",
-    "yields surge", "payrolls beat", "strong jobs", "fed holds", "cut delay"
-)
-_USD_BEAR_KEYWORDS = (
-    "dovish", "rate cut", "cooling inflation", "cpi misses", "dollar drops",
-    "dollar slides", "dollar falls", "usd weakens", "treasury yields fall",
-    "yields drop", "weak jobs", "unemployment rises", "gold surges", "gold rallies"
-)
-_GOLD_BULL_KEYWORDS = (
-    "gold surges", "gold rallies", "gold climbs", "gold hits", "xau/usd rises",
-    "safe haven", "geopolitical", "central bank buying", "gold bullish"
-)
-_GOLD_BEAR_KEYWORDS = (
-    "gold falls", "gold drops", "gold slides", "gold retreats", "xau/usd drops",
-    "gold bearish", "gold tumbles"
-)
+_USD_BULL_WEIGHTS = {
+    "hawkish": 2, "rate hike": 2, "higher for longer": 2, "hot inflation": 2, "cpi beats": 2,
+    "dollar surges": 2, "dollar rallies": 2, "usd climbs": 1, "usd strengthens": 1,
+    "treasury yields rise": 2, "yields surge": 2, "payrolls beat": 2, "strong jobs": 2,
+    "fed holds": 1, "cut delay": 2, "beat forecast": 1, "hotter than expected": 2,
+}
+_USD_BEAR_WEIGHTS = {
+    "dovish": 2, "rate cut": 2, "cooling inflation": 2, "cpi misses": 2, "dollar drops": 2,
+    "dollar slides": 2, "dollar falls": 2, "usd weakens": 1, "treasury yields fall": 2,
+    "yields drop": 2, "weak jobs": 2, "unemployment rises": 2, "cooler than expected": 2,
+    "misses forecast": 1,
+}
+_GOLD_BULL_WEIGHTS = {
+    "gold surges": 2, "gold rallies": 2, "gold climbs": 1, "gold hits": 1, "xau/usd rises": 2,
+    "safe haven": 2, "geopolitical": 1, "central bank buying": 2, "gold bullish": 2,
+}
+_GOLD_BEAR_WEIGHTS = {
+    "gold falls": 2, "gold drops": 2, "gold slides": 2, "gold retreats": 1, "xau/usd drops": 2,
+    "gold bearish": 2, "gold tumbles": 2,
+}
+_NEGATIONS = ("not ", "no ", "less ", "fails to ", "unlikely ")
+
+
+def _weighted_lexicon_score(text: str, weights: dict[str, int]) -> int:
+    score = 0
+    for kw, w in weights.items():
+        idx = text.find(kw)
+        if idx != -1:
+            prefix = text[max(0, idx - 16):idx]
+            negated = any(neg in prefix for neg in _NEGATIONS)
+            score += -w if negated else w
+    return score
 
 
 def classify_headline_sentiment(title: str) -> dict:
     text = (title or "").lower()
-    usd_score = sum(1 for kw in _USD_BULL_KEYWORDS if kw in text) - sum(1 for kw in _USD_BEAR_KEYWORDS if kw in text)
-    gold_score = sum(1 for kw in _GOLD_BULL_KEYWORDS if kw in text) - sum(1 for kw in _GOLD_BEAR_KEYWORDS if kw in text)
+    usd_score = _weighted_lexicon_score(text, _USD_BULL_WEIGHTS) - _weighted_lexicon_score(text, _USD_BEAR_WEIGHTS)
+    gold_score = _weighted_lexicon_score(text, _GOLD_BULL_WEIGHTS) - _weighted_lexicon_score(text, _GOLD_BEAR_WEIGHTS)
 
     if gold_score > 0 or usd_score < 0:
         tag = "GOLD BUY / USD SELL"
@@ -46,7 +60,7 @@ def classify_headline_sentiment(title: str) -> dict:
         tag = "USD BUY / GOLD SELL"
     else:
         tag = "NEUTRAL / INFO"
-    return {"tag": tag, "usd_score": usd_score, "gold_score": gold_score}
+    return {"tag": tag, "usd_score": usd_score, "gold_score": gold_score, "model": "fx_lexicon"}
 
 
 def fetch_live_news_feeds(limit: int = 12) -> dict:
